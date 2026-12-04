@@ -130,20 +130,135 @@ def ram():
             o.append([i["pid"], i["name"], i["memory_info"].rss])
     return sorted(o, key=lambda x: -x[2])[:20]
 
-def nettool(k, h):
+def dns_ms(server, name, t=2.0):
+    """Time one raw UDP DNS A-query. Returns milliseconds, or None if it failed."""
+    qid = os.urandom(2)
+    pkt = qid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(bytes([len(p)]) + p for p in name.encode("idna").split(b".")) + b"\x00\x00\x01\x00\x01"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(t); t0 = time.time()
+        try: s.sendto(pkt, (server, 53)); d = s.recv(1024)
+        except Exception: return None
+    return (time.time() - t0) * 1000 if d[:2] == qid else None
+
+def parse_ports(x):
+    out = []
+    for part in re.split(r"[,\s]+", (x or "").strip()):
+        if not part: continue
+        m = re.match(r"^(\d{1,5})(?:-(\d{1,5}))?$", part)
+        if not m: raise Exception("Ports look like: 22,80,443 or 8000-8100")
+        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+        if not (0 < a <= b <= 65535): raise Exception("Ports must be between 1 and 65535")
+        out += range(a, b + 1)
+    if len(out) > 1024: raise Exception("Please scan at most 1024 ports at a time")
+    return sorted(set(out))
+
+def http_check(u):
+    import http.client
+    if not re.match(r"^https?://", u, re.I): u = "https://" + u
+    lines, t_all = [], time.time()
+    for hop in range(6):
+        p = urlparse(u)
+        if p.scheme not in ("http", "https") or not p.hostname: raise Exception("Enter a web address like example.com or https://example.com")
+        C = http.client.HTTPSConnection if p.scheme == "https" else http.client.HTTPConnection
+        c = C(p.hostname, p.port, timeout=15); t0 = time.time()
+        try:
+            c.request("GET", (p.path or "/") + ("?" + p.query if p.query else ""), headers={"User-Agent": "toolbox", "Accept": "*/*"})
+            r = c.getresponse(); ms = (time.time() - t0) * 1000
+            cert = c.sock.getpeercert() if p.scheme == "https" and c.sock else None
+            body = r.read(200000)
+            lines.append(f"{hop + 1}. {u}\n   {r.status} {r.reason}   {ms:.0f} ms   {len(body)/1024:.1f} KB (first 200 KB max)")
+            hd = {k.lower(): v for k, v in r.getheaders()}
+            if r.status in (301, 302, 303, 307, 308) and hd.get("location"):
+                u = urllib_join(u, hd["location"]); continue
+            for k in ("server", "content-type", "content-encoding", "cache-control", "strict-transport-security", "x-powered-by", "via"):
+                if k in hd: lines.append(f"   {k}: {hd[k][:120]}")
+            if cert: lines.append(f"   certificate expires: {cert.get('notAfter')}")
+            break
+        finally: c.close()
+    else: lines.append("Stopped after 6 redirects.")
+    return "\n".join(lines) + f"\n\nTotal time: {time.time() - t_all:.2f} s"
+
+def urllib_join(base, loc):
+    from urllib.parse import urljoin
+    return urljoin(base, loc)
+
+def mtu_find(h):
+    def ok(n):
+        o = sh(["ping", "-n", "1", "-f", "-l", str(n), "-w", "1500", h], 10)
+        return "TTL=" in o and "fragment" not in o.lower()
+    if not ok(32): return "Host did not answer a basic ping, so the MTU cannot be tested."
+    lo, hi = 32, 1472
+    if ok(hi): lo = hi
+    else:
+        while lo < hi - 1:
+            mid = (lo + hi) // 2
+            lo, hi = (mid, hi) if ok(mid) else (lo, mid)
+    return f"Largest packet without fragmenting: {lo} bytes\nPath MTU: {lo + 28} bytes (typical Ethernet is 1500; PPPoE 1492; VPN tunnels are often lower)"
+
+def nettool(k, h, x="", s=""):
+    if k == "myinfo":
+        keep = r"adapter|Description|Physical|DHCP Enabled|IPv4|IPv6|Subnet|Default Gateway|DNS Servers|Lease"
+        return "\n".join(l.rstrip() for l in sh("ipconfig /all").splitlines() if re.search(keep, l, re.I) and "Media disconnected" not in l)
+    if k == "speedfull":
+        import urllib.request
+        rq = lambda u, d=None: urllib.request.urlopen(urllib.request.Request(u, data=d, headers={"User-Agent": "toolbox"}), timeout=40)
+        lat = []
+        for _ in range(5):
+            t = time.time(); rq("https://speed.cloudflare.com/__down?bytes=0").read(); lat.append((time.time() - t) * 1000)
+        t = time.time(); n = len(rq("https://speed.cloudflare.com/__down?bytes=25000000").read()); dn = n * 8 / 1e6 / (time.time() - t)
+        t = time.time(); rq("https://speed.cloudflare.com/__up", os.urandom(10_000_000)).read(); up = 80 / (time.time() - t)
+        return (f"Latency:   {min(lat):.0f} ms (best of 5, avg {sum(lat)/len(lat):.0f} ms)\nDownload:  {dn:.1f} Mbps\nUpload:    {up:.1f} Mbps\n\n"
+                "Tested against Cloudflare with one 25 MB download and one 10 MB upload, so very fast connections may read a little low.")
+    if k == "http": return http_check(h)
     if k == "speed":
         import urllib.request
         t = time.time(); n = len(urllib.request.urlopen("https://speed.cloudflare.com/__down?bytes=25000000", timeout=30).read())
         return f"Downloaded {n/1e6:.0f} MB at {n*8/1e6/(time.time()-t):.1f} Mbps"
     if not re.match(r"^[\w.\-:]{1,253}$", h): raise Exception("Invalid host")
     if k == "ports":
-        if not ipaddress.ip_address(socket.gethostbyname(h)).is_private: raise Exception("Port scan is limited to devices on your own network")
-        def p(x):
+        ip = socket.gethostbyname(h)
+        if not ipaddress.ip_address(ip).is_private: raise Exception("Port scan is limited to devices on your own network")
+        todo = parse_ports(x) or [21, 22, 23, 25, 53, 80, 110, 135, 139, 443, 445, 3389, 5900, 8080]
+        def p(n):
             c = socket.socket(); c.settimeout(.5)
-            try: return x if c.connect_ex((h, x)) == 0 else 0
+            try: return n if c.connect_ex((ip, n)) == 0 else 0
             finally: c.close()
-        with ThreadPoolExecutor(32) as ex: o = [x for x in ex.map(p, [21, 22, 23, 25, 53, 80, 110, 135, 139, 443, 445, 3389, 5900, 8080]) if x]
-        return "Open ports: " + (", ".join(map(str, o)) or "none of the common ports")
+        with ThreadPoolExecutor(64) as ex: o = [n for n in ex.map(p, todo) if n]
+        def nm(n):
+            try: return socket.getservbyport(n)
+            except Exception: return "unknown"
+        return f"Scanned {len(todo)} port(s) on {h} ({ip})\n\n" + ("\n".join(f"{n:>5}  open  {nm(n)}" for n in o) or "No open ports found.")
+    if k == "rdns":
+        try: return f"{h}  ->  {socket.gethostbyaddr(h)[0]}"
+        except Exception: return f"No reverse DNS (PTR) name found for {h}."
+    if k == "dnsrec":
+        t = (x or "A").upper()
+        if t not in ("A", "AAAA", "MX", "TXT", "NS", "CNAME", "SOA", "SRV", "CAA", "PTR", "ANY"): raise Exception("Unsupported record type")
+        if s and not re.match(r"^[\w.\-:]{1,253}$", s): raise Exception("Invalid DNS server")
+        return sh(["nslookup", f"-type={t}", h] + ([s] if s else []), 30)
+    if k == "dnsbench":
+        names = ["google.com", "youtube.com", "wikipedia.org", "amazon.com", "github.com"]
+        servers = [("Cloudflare", "1.1.1.1"), ("Google", "8.8.8.8"), ("Quad9", "9.9.9.9"), ("OpenDNS", "208.67.222.222")]
+        try:
+            gw = re.search(r"Default Gateway[ .]*:\s*(\d+\.\d+\.\d+\.\d+)", sh("ipconfig"))
+            if gw: servers.insert(0, ("Your router", gw.group(1)))
+        except Exception: pass
+        res = []
+        for nm_, ip in servers:
+            ts = [dns_ms(ip, n) for n in names]; ok = [t for t in ts if t is not None]
+            res.append((sum(ok) / len(ok) if ok else 1e9, nm_, ip, len(ok), len(names)))
+        res.sort()
+        out = ["DNS server response times (average of 5 lookups, lower is better):", ""]
+        for i, (avg, nm_, ip, n, tot) in enumerate(res):
+            out.append(f"{'*' if i == 0 and avg < 1e9 else ' '} {nm_:<12} {ip:<16} " + (f"{avg:6.1f} ms   ({n}/{tot} answered)" if avg < 1e9 else "no answer (blocked or unreachable)"))
+        return "\n".join(out) + "\n\nThe first row (*) is fastest right now. Results vary with time of day and caching."
+    if k == "mtu": return mtu_find(h)
+    if k == "latency":
+        n = 20; avg, loss, ts = ping(h, n)
+        if not ts: return f"No replies from {h}. It may be offline or blocking ping."
+        jit = sum(abs(a - b) for a, b in zip(ts, ts[1:])) / max(1, len(ts) - 1)
+        bars = "".join("▁▂▃▄▅▆▇█"[min(7, int((t - min(ts)) / max(1, max(ts) - min(ts)) * 7))] for t in ts)
+        return (f"Sent {n}, received {len(ts)}  (packet loss {loss:.0f}%)\nMin {min(ts)} ms   Avg {avg:.1f} ms   Max {max(ts)} ms   Jitter {jit:.1f} ms\n\n{bars}\n(each bar is one reply, taller is slower)")
     return sh({"ping": ["ping", "-n", "4", h], "trace": ["tracert", "-d", "-h", "20", h], "dns": ["nslookup", h]}[k], 90)
 
 def rep(k):
@@ -1915,7 +2030,7 @@ class H(BaseHTTPRequestHandler):
             elif r == "native": o = native(q("k"))
             elif r == "rbin": o = rbin(b)
             elif r == "ram": o = ram()
-            elif r == "nt": o = nettool(q("k"), q("h"))
+            elif r == "nt": o = nettool(q("k"), q("h"), q("x"), q("s"))
             elif r == "rep": o = rep(q("k"))
             elif r == "chat": o = chat(b)
             elif r == "pkt": o = {"hex": hexdump(int(q("n")))}
@@ -2033,6 +2148,128 @@ pre,.mono,textarea{font:12.5px 'JetBrains Mono',Consolas,monospace}pre{margin:0;
 .pal{position:fixed;inset:0;background:rgba(0,0,0,.7);backdrop-filter:blur(6px);display:grid;place-items:start center;padding-top:15vh;z-index:90}.pal .card{width:min(420px,90vw);background:var(--bg-elevated)}
 .sw{width:26px;height:26px;border-radius:50%;padding:0;border:2px solid var(--border-subtle)}.sw:hover{transform:scale(1.12);background:inherit}
 @media(max-width:1250px){#xNet,.hl .sub{display:none}}@media(max-width:980px){#xCmdBtn{width:44px!important}#xCmdBtn span:not(.kbd){display:none}#xCmdBtn .kbd{display:none}.crumb{display:none}}@media(max-width:760px){#xSide:not(.off){position:absolute;z-index:40;height:calc(100% - 56px);top:56px}#xMain{padding:14px}}
+/* ===== visual polish layer ===== */
+:root{--r-lg:18px;--r-md:12px;--ease:cubic-bezier(.22,1,.36,1);--glow:0 0 0 3px rgba(var(--accent-rgb),.22)}
+::selection{background:rgba(var(--accent-rgb),.35)}
+body{letter-spacing:.005em;font-feature-settings:"cv11","ss01"}
+*{scrollbar-width:thin;scrollbar-color:rgba(148,163,184,.3) transparent}
+:focus-visible{outline:2px solid rgba(var(--accent-rgb),.8);outline-offset:2px}
+input:focus-visible,select:focus-visible,textarea:focus-visible{outline:0}
+
+/* header: soft accent hairline + depth */
+header{position:relative;box-shadow:0 8px 30px -14px rgba(0,0,0,.6)}
+header:after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:1px;background:linear-gradient(90deg,transparent,rgba(var(--accent-rgb),.55),transparent);opacity:.7;pointer-events:none}
+.logo{background:linear-gradient(135deg,rgba(var(--accent-rgb),1),#6366f1);box-shadow:0 8px 20px -6px rgba(var(--accent-rgb),.65),inset 0 1px 0 rgba(255,255,255,.35)}
+.pill{transition:border-color .15s,background .15s,transform .15s var(--ease)}.pill:hover{border-color:rgba(var(--accent-rgb),.4)}
+button.pill:active{transform:scale(.97)}
+.crumb{backdrop-filter:blur(6px)}
+
+/* sidebar */
+#xSide{box-shadow:inset -1px 0 0 rgba(255,255,255,.02),12px 0 40px -24px rgba(0,0,0,.6)}
+.sfw input{border-radius:12px;background:var(--ctl)}
+.home{border-radius:14px;background:linear-gradient(135deg,rgba(var(--accent-rgb),.22),rgba(99,102,241,.14));box-shadow:0 6px 18px -8px rgba(var(--accent-rgb),.5)}
+.nv{position:relative;transition:background .15s,color .15s,padding-left .2s var(--ease)}
+.nv:hover{padding-left:13px}
+.nv.on{background:linear-gradient(90deg,rgba(var(--accent-rgb),.2),rgba(var(--accent-rgb),.06))}
+.nv.on:before{content:"";position:absolute;left:0;top:20%;bottom:20%;width:3px;border-radius:3px;background:var(--accent-hex);box-shadow:0 0 10px rgba(var(--accent-rgb),.8)}
+.nv .ni{width:26px;height:26px;border-radius:8px;background:rgba(var(--cc),.12)}
+.sh{margin-top:14px}
+.ch{border-radius:10px}
+.cn{background:rgba(var(--accent-rgb),.1);color:var(--accent-hex)}
+
+/* top-level layout */
+#xMain{padding:24px 32px}
+.hd h2{font-size:19px;font-weight:700;letter-spacing:-.01em}
+.seg{border-radius:12px;padding:3px}.seg button{border:0;border-radius:9px;padding:5px 12px;transition:background .15s,color .15s}
+.seg button:hover{background:rgba(148,163,184,.1)}
+
+/* telemetry cards */
+.tcard{border-radius:var(--r-lg);padding:18px;position:relative;overflow:hidden;transition:transform .25s var(--ease),border-color .2s,box-shadow .25s}
+.tcard:before{content:"";position:absolute;right:-40px;top:-40px;width:140px;height:140px;border-radius:50%;background:radial-gradient(circle,rgba(var(--cc),.22),transparent 70%);pointer-events:none}
+.tcard:hover{box-shadow:0 18px 40px -16px rgba(var(--cc),.45),inset 0 1px 0 rgba(255,255,255,.1)}
+.vv b{font-size:28px;letter-spacing:-.02em}
+.pb,.macb,.bar{background:rgba(100,116,139,.2);box-shadow:inset 0 1px 2px rgba(0,0,0,.25)}
+.pb i{background:linear-gradient(90deg,rgba(var(--cc),.65),rgb(var(--cc)));box-shadow:0 0 12px rgba(var(--cc),.55)}
+.bar i{background:linear-gradient(90deg,rgba(var(--accent-rgb),.6),var(--accent-hex));box-shadow:0 0 10px rgba(var(--accent-rgb),.5)}
+.macb i{background:linear-gradient(90deg,rgba(var(--accent-rgb),.5),var(--accent-hex))}
+.mini{transition:background .15s,transform .15s}.mini:hover{background:rgba(var(--cc),.3)}
+
+/* dock + pills */
+.dock{border-radius:var(--r-lg);box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 8px 24px -14px rgba(0,0,0,.5)}
+.bs button{transition:transform .18s var(--ease),border-color .15s,box-shadow .18s,background .15s}
+.bs button:hover{transform:translateY(-2px);border-color:rgba(var(--accent-rgb),.45);box-shadow:0 8px 18px -10px rgba(var(--accent-rgb),.55)}
+.pills{scrollbar-width:none}.pills::-webkit-scrollbar{display:none}
+.pills button{border-radius:99px;padding:6px 14px;transition:background .15s,color .15s,border-color .15s,transform .15s var(--ease)}
+.pills button:hover{transform:translateY(-1px);border-color:rgba(var(--accent-rgb),.35)}
+.pills button.on{box-shadow:0 4px 14px -6px rgba(var(--accent-rgb),.6)}
+
+/* module cards */
+.sec h2{font-size:12px;text-transform:uppercase;letter-spacing:.09em;color:var(--text-secondary);font-weight:600;margin:28px 0 12px}
+.sec h2:after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--border-subtle),transparent)}
+.fcard{border-radius:var(--r-lg)}
+.ib{border-radius:13px;background:linear-gradient(145deg,rgba(var(--cc,var(--accent-rgb)),.2),rgba(var(--cc,var(--accent-rgb)),.06));box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}
+.fcard h3{letter-spacing:-.005em}
+.empty{border-radius:var(--r-lg);background:rgba(148,163,184,.04)}
+
+/* workbench header */
+.wbt{border-radius:var(--r-lg);padding:16px 18px;box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 10px 30px -18px rgba(0,0,0,.6);background:linear-gradient(135deg,rgba(var(--accent-rgb),.07),var(--bg-card) 55%)}
+.wbt h2{font-size:18px;font-weight:700;letter-spacing:-.01em}
+#xWbBody{animation:rise .35s var(--ease)}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+/* controls */
+button,input,select,textarea{border-radius:var(--r-md);transition:border-color .15s,box-shadow .15s,background .15s,transform .12s,filter .15s}
+button{background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,0)),var(--ctl);font-weight:500}
+button:hover{border-color:rgba(var(--accent-rgb),.35)}
+input:hover,select:hover,textarea:hover{border-color:rgba(148,163,184,.28)}
+input:focus,select:focus,textarea:focus{border-color:rgba(var(--accent-rgb),.7);box-shadow:var(--glow);background:var(--ctl-h)}
+button.pri{background:linear-gradient(135deg,var(--accent-hex),rgba(var(--accent-rgb),.78));box-shadow:0 6px 18px -6px rgba(var(--accent-rgb),.7),inset 0 1px 0 rgba(255,255,255,.35)}
+button.pri:hover{transform:translateY(-1px);box-shadow:0 10px 22px -8px rgba(var(--accent-rgb),.85),inset 0 1px 0 rgba(255,255,255,.4)}
+button.pri:active{transform:translateY(0) scale(.98)}
+button:disabled{opacity:.5;cursor:not-allowed}
+input[type=checkbox]{width:16px;height:16px;padding:0;border-radius:5px;vertical-align:-3px}
+input[type=range]{accent-color:var(--accent-hex)}
+select{cursor:pointer}
+
+/* cards, tables, code */
+.card{border-radius:var(--r-lg);box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 6px 22px -14px rgba(0,0,0,.5)}
+label.card{transition:border-color .15s,background .15s,transform .18s var(--ease)}label.card:hover{border-color:rgba(var(--accent-rgb),.4);transform:translateY(-2px)}
+table{border-collapse:separate;border-spacing:0}
+th{font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;font-weight:600;padding:10px;backdrop-filter:blur(10px);border-bottom:1px solid rgba(var(--accent-rgb),.25)}
+td{transition:background .12s}
+tbody tr:nth-child(even) td{background:rgba(148,163,184,.035)}
+tbody tr:hover td{background:rgba(var(--accent-rgb),.08)}
+tr:last-child td{border-bottom:0}
+td button{padding:3px 10px;font-size:12px;border-radius:8px}
+pre{line-height:1.55}
+pre.sc,.card>pre.sc,#to,#jl,#o,#hx{background:rgba(2,6,15,.45);border:1px solid var(--border-subtle);border-radius:var(--r-md);padding:12px 14px;box-shadow:inset 0 2px 8px rgba(0,0,0,.25)}
+html.light-theme pre.sc,html.light-theme #to,html.light-theme #jl,html.light-theme #o,html.light-theme #hx{background:rgba(15,23,42,.05)}
+textarea{line-height:1.55}
+.row{transition:background .12s,padding-left .15s var(--ease)}.row:hover{padding-left:12px;background:rgba(var(--accent-rgb),.1)}
+.chip{font-weight:500}
+.kbd{box-shadow:0 1px 0 rgba(0,0,0,.35)}
+
+/* overlays */
+#xCmd,.pal{backdrop-filter:blur(10px) saturate(120%)}
+.cm{border-radius:20px;animation:pop .22s var(--ease);box-shadow:0 40px 100px -20px rgba(0,0,0,.7),0 0 0 1px rgba(var(--accent-rgb),.18)}
+.pal .card{animation:pop .22s var(--ease)}
+@keyframes pop{from{opacity:0;transform:translateY(10px) scale(.97)}to{opacity:1;transform:none}}
+.cr{transition:background .12s}
+.cr.on{box-shadow:inset 3px 0 0 var(--accent-hex)}
+.toast{border-radius:16px;border-left:3px solid var(--accent-hex);backdrop-filter:blur(14px)}
+
+@media (prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}
+@media(max-width:760px){#xMain{padding:14px}}
+
+/* network tools page */
+.ntc{margin-bottom:16px;display:flex;flex-direction:column;gap:16px}
+.ntr{display:flex;gap:12px;flex-wrap:wrap}.ntf{display:flex;flex-direction:column;gap:5px;flex:1;min-width:150px}.ntf label,.ntl{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;color:var(--text-secondary)}
+.ntf input,.ntf select{width:100%}
+.ntg{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.ntl{width:92px;flex:none}.ntb{display:flex;gap:8px;flex-wrap:wrap}
+.ntb button{display:flex;align-items:center;gap:7px;font-size:12.5px;padding:7px 13px}.ntb button .ico{width:15px;height:15px;opacity:.85}
+.ntb button.run{animation:pulse 1s infinite}@keyframes pulse{50%{opacity:.55}}
+.nth{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px}.nsp{font:12px 'JetBrains Mono',Consolas,monospace;color:var(--accent-hex)}
+@media(max-width:760px){.ntl{width:100%}}
 </style></head><body><header class="glass">
 <div class=hl><button id=xSbt class=ibtn title="Toggle sidebar"><i data-lucide="panel-left" class=ico>☰</i></button><div class=logo onclick="go('ov')"><i></i><i></i><i></i><i></i></div>
 <div style="min-width:0"><div style="display:flex;align-items:center;gap:8px"><span class=ttl onclick="go('ov')">Windows 11 Toolbox</span><span id=xCrumb class=crumb>Overview &amp; Health</span></div><div class=sub>Network, system &amp; file tools in one place</div></div></div>
@@ -2107,8 +2344,20 @@ function maint(el){el.innerHTML=`<div class=tb><button onclick="api('maint',{key
 function rm(el){el.innerHTML=`<div class=tb><button class=pri id=b>End selected</button><button id=r>Refresh</button><span style=color:var(--m)>Your own apps only, biggest first. System processes are protected. Nothing is pre-selected.</span></div><div class="card sc"><table><tbody id=t></tbody></table></div>`;
 const f=async()=>{$("t").innerHTML=(await api("ram")).map(p=>`<tr><td><input type=checkbox class=rk value=${p[0]}><td>${E(p[1])}<td>${p[0]}<td>${B(p[2])}`).join("")};
 $("r").onclick=f;$("b").onclick=async()=>{const ids=[...document.querySelectorAll(".rk:checked")].map(x=>x.value);if(ids.length&&confirm("End "+ids.length+" processes? Unsaved work in them will be lost.")){for(const p of ids)await api("kill",{pid:p}).catch(()=>0);f()}};f()}
-function nt(el){el.innerHTML=`<div class=tb><input id=h value=google.com style=flex:1><button id=n1>Ping</button><button id=n2>Traceroute</button><button id=n3>DNS</button><button id=n4>Port scan (LAN only)</button><button id=n6>Who uses port</button><button class=pri id=n5>Speed test</button></div><div class=card><pre id=o class=sc style=height:60vh></pre></div>`;
-[["n1","ping"],["n2","trace"],["n3","dns"],["n4","ports"],["n5","speed"]].map(([i,k])=>$(i).onclick=async()=>{$("o").textContent="Running...";$("o").textContent=await api("nt?k="+k+"&h="+encodeURIComponent($("h").value))});$("n6").onclick=async()=>{$("o").textContent=await api("port?p="+(parseInt($("h").value)||0))}}
+const NTH=[];
+function nt(el){const G=[["Reachability",[["ping","Ping","activity"],["latency","Latency & jitter","gauge"],["trace","Traceroute","route"],["mtu","MTU finder","ruler"],["http","Website check","globe"]]],["DNS",[["dns","Lookup","search"],["dnsrec","Record lookup","list"],["rdns","Reverse DNS","undo-2"],["dnsbench","DNS speed test","timer"]]],["This network",[["speedfull","Speed test","gauge","pri"],["ports","Port scan (LAN)","scan"],["port","Who uses port","plug"],["myinfo","My network info","info"]]]];
+el.innerHTML=`<div class="card ntc"><div class=ntr><div class=ntf style="flex:2"><label>Host, address or website</label><input id=h value=google.com list=hl spellcheck=false autocomplete=off><datalist id=hl>${NTH.map(x=>`<option value="${E(x)}">`).join("")}</datalist></div><div class=ntf><label>Ports (port scan)</label><input id=px placeholder="22,80,443 or 8000-8100"></div><div class=ntf style="flex:.7"><label>DNS record</label><select id=dt>${["A","AAAA","MX","TXT","NS","CNAME","SOA","SRV","CAA","PTR","ANY"].map(t=>`<option>${t}</option>`).join("")}</select></div><div class=ntf><label>DNS server (optional)</label><input id=ds2 placeholder="1.1.1.1" spellcheck=false></div></div>
+${G.map(g=>`<div class=ntg><span class=ntl>${g[0]}</span><div class=ntb>${g[1].map(b=>`<button data-k=${b[0]} class="${b[3]||""}"><i data-lucide="${b[2]}" class=ico></i>${b[1]}</button>`).join("")}</div></div>`).join("")}</div>
+<div class=card><div class=nth><span id=ns class=sub>Pick a tool above. Press Enter in the host box to ping.</span><span class=nsp id=nsp></span></div><pre id=o class=sc style=height:50vh></pre></div>`;
+const btns=[...el.querySelectorAll(".ntb button")];let busy=0;
+const run=async b=>{if(busy)return;const k=b.dataset.k,h=$("h").value.trim();busy=1;btns.forEach(x=>x.disabled=true);b.classList.add("run");
+if(k!="http")h=h.replace(/^[a-z]+:\/\//i,"").split("/")[0];const t0=performance.now(),tm=setInterval(()=>{$("nsp").textContent=((performance.now()-t0)/1000).toFixed(0)+" s"},500);$("o").textContent="Running "+b.textContent+"...";$("ns").textContent=b.textContent+(["speedfull","myinfo","dnsbench"].includes(k)?"":"  -  "+h);
+try{if(h&&!NTH.includes(h)){NTH.unshift(h);NTH.splice(8)}
+let r;if(k=="port")r=await api("port?p="+(parseInt(h)||0));else r=await api("nt?k="+k+"&h="+encodeURIComponent(h)+"&x="+encodeURIComponent(k=="dnsrec"?$("dt").value:$("px").value)+"&s="+encodeURIComponent($("ds2").value.trim()));
+$("o").textContent=typeof r=="string"?r:JSON.stringify(r,null,2);$("ns").textContent+="  -  done in "+((performance.now()-t0)/1000).toFixed(1)+" s"}
+catch(e){$("o").textContent="Failed: "+(e&&e.message||e)}
+finally{clearInterval(tm);$("nsp").textContent="";busy=0;btns.forEach(x=>x.disabled=false);b.classList.remove("run")}};
+btns.forEach(b=>b.onclick=()=>run(b));$("h").onkeydown=e=>{if(e.key=="Enter")run(btns[0])};icons()}
 const RP=[["startup","Startup apps"],["startset","Startup settings"],["services","Services"],["events","Errors (48 h)"],["drivers","Drivers"],["battery","Battery report"],["tempscan","Scan temp files"],["tempclean","Clean temp files"]];
 function rp(el){el.innerHTML=`<div class=tb>${RP.map(r=>`<button data-k=${r[0]}>${r[1]}</button>`).join("")}</div><div class=card><pre id=o class=sc style=height:62vh></pre></div>`;
 el.querySelectorAll("button").forEach(b=>b.onclick=async()=>{if(b.dataset.k=="tempclean"&&!confirm("Delete files in your Temp folder?"))return;$("o").textContent="Running...";$("o").textContent=await api("rep?k="+b.dataset.k)})}
@@ -2374,7 +2623,7 @@ fl:{t:"Files",ic:"📁",d:"Browse, search and edit files",r:files},
 ap:{t:"App Installer",ic:"📦",d:"Batch install essentials via winget",r:apps},
 mt:{t:"Network & Maintenance",ic:"🔧",d:"Flush DNS, reset Winsock, SFC, DISM",r:maint},
 rm:{t:"RAM Cleaner",ic:"🧹",d:"End heavy apps to free memory",r:rm},
-nt:{t:"Network Tools",ic:"🌐",d:"Ping, traceroute, DNS, ports, speed",r:nt},
+nt:{t:"Network Tools",ic:"🌐",d:"Ping, latency, traceroute, DNS, MTU, website check, ports, speed",r:nt},
 rp:{t:"System Reports",ic:"📊",d:"Startup, services, errors, drivers, cleanup",r:rp},
 ai:{t:"Vision AI",ic:"🤖",d:"Chat with a local model",r:ai},
 db:{t:"Tweaks & Privacy",ic:"🛡",d:"Telemetry, ads, taskbar and Explorer tweaks",r:dbl},
