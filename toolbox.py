@@ -577,6 +577,10 @@ TOOLS = {
   ("mtu", "MTU and adapters", r"netsh interface ipv4 show subinterfaces; ipconfig /all"),
  ],
  "Developer": [
+  ("vsinst", "Visual Studio installs", r"""$v=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'; if(Test-Path $v){ & $v -all -prerelease -products * -format value -property displayName; & $v -all -prerelease -products * -property installationPath } else { 'Visual Studio is not installed' }"""),
+  ("sdks", ".NET SDKs and runtimes", r"if(Get-Command dotnet -ErrorAction SilentlyContinue){ '== SDKs'; dotnet --list-sdks; '== Runtimes'; dotnet --list-runtimes } else { '.NET is not installed' }"),
+  ("devports", "Listening ports and their apps", r"Get-NetTCPConnection -State Listen | Sort-Object LocalPort -Unique | Select LocalAddress,LocalPort,@{n='Process';e={(Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName}} | Format-Table -Auto | Out-String -Width 120"),
+  ("npmg", "Global npm packages", r"if(Get-Command npm -ErrorAction SilentlyContinue){ npm ls -g --depth=0 } else { 'npm is not installed' }"),
   ("envchk", "Installed dev tools", r"foreach($c in 'python','git','node','npm','java','dotnet','docker','winget'){ if(Get-Command $c -ErrorAction SilentlyContinue){ '{0}: {1}' -f $c,((& $c --version 2>&1) | Select -First 1) } else { '{0}: not installed' -f $c } }"),
   ("pipout", "Outdated pip packages", r"python -m pip list --outdated", 120),
   ("adb", "Android devices (ADB)", r"adb devices -l"),
@@ -1181,14 +1185,14 @@ def mixer(b):
     finally: comtypes.CoUninitialize()
 
 # ---- v9: lite mode, self-check, change history, scheduler, security, finders, env, dev tools, games, stress ----
-TB_VERSION = "9.0"
-LITE_OFF = "pc wx cb db sm sv fw bl wu px rm tr ap dn wa pg lc ds nw ia cf ev".split()
+TB_VERSION = "11.0"
+LITE_OFF = "pc wx cb db sm sv fw bl wu px rm tr ap dn wa pg lc ds nw ia cf ev cs".split()
 LITE = os.environ.get("TOOLBOX_LITE") == "1" or "lite" in os.path.basename(sys.argv[0]).lower() or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "lite.flag"))
 def off_mods(): return set(LITE_OFF) if LITE else set(settings().get("off", []))
 RMAP = {"capstart": ["pc"], "cap": ["pc"], "capstop": ["pc"], "pkt": ["pc"], "pcap": ["pc"], "wprof": ["wx"], "wkey": ["wx"], "cb": ["cb"], "tweak": ["db"], "startset": ["sm"], "svcset": ["sv"],
         "fwadd": ["fw"], "fwdel": ["fw"], "bloatrm": ["bl"], "bloatre": ["bl"], "wuinst": ["wu"], "wupause": ["wu"], "wuun": ["wu"], "proxy": ["px"], "hosts": ["px"], "kill": ["tm", "rm"],
         "cmd": ["tr"], "install": ["ap"], "dnsset": ["dn"], "adtog": ["dn"], "fwatch": ["wa"], "fim": ["wa"], "ow": ["wa"], "plug": ["pg"], "launch": ["lc"], "vpnset": ["ds"],
-        "wol": ["nw"], "ndset": ["nw"], "appun": ["ia"], "finderdel": ["cf"], "cachedel": ["cf"], "envset": ["ev"]}
+        "studio": ["cs"], "wol": ["nw"], "ndset": ["nw"], "appun": ["ia"], "finderdel": ["cf"], "cachedel": ["cf"], "envset": ["ev"]}
 
 def selfcheck():
     ok, wn, bd = "ok", "warn", "fail"
@@ -1875,6 +1879,730 @@ def cap_start():
     threading.Thread(target=sniff, args=(s,), daemon=True).start()
     return {"ip": ip}
 
+# ---- v11: Code Studio (built-in IDE: editor, run/build, debugger, git, packages, toolchains) ----
+STF = os.path.join(os.path.expanduser("~"), ".toolbox_studio.json")
+SDIR = os.path.join(os.path.expanduser("~"), ".toolbox_studio")
+WIN = os.name == "nt"
+S_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "bin", "obj", "target", ".vs", ".build", "dist", "build"}
+RUN = {"id": 0, "out": "", "base": 0, "run": False, "code": None, "p": None, "probs": [], "kind": ""}
+DBG = {"on": False, "conn": None, "state": None, "seq": 0, "reply": None, "rseq": 0}
+RLOCK = threading.Lock()
+
+def st_cfg(**kw):
+    try:
+        with open(STF, encoding="utf-8") as h: c = json.load(h)
+    except Exception: c = {}
+    if kw:
+        c.update(kw)
+        with open(STF, "w", encoding="utf-8") as h: json.dump(c, h)
+    return c
+
+def st_path_refresh():
+    """Pick up PATH changes made by installers without restarting the toolbox."""
+    if not WIN: return
+    try:
+        import winreg
+        have = os.environ.get("PATH", "").split(os.pathsep)
+        for hive, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"), (winreg.HKEY_CURRENT_USER, "Environment")):
+            try:
+                with winreg.OpenKey(hive, key) as k:
+                    for d in os.path.expandvars(winreg.QueryValueEx(k, "Path")[0]).split(os.pathsep):
+                        if d and d not in have: have.append(d)
+            except OSError: pass
+        os.environ["PATH"] = os.pathsep.join(have)
+    except Exception: pass
+
+def st_which(c):
+    p = shutil.which(c)
+    return None if p and "windowsapps" in p.lower() and c.startswith("python") else p   # skip the Microsoft Store stub
+
+def st_python(root=""):
+    for v in (".venv", "venv"):
+        p = os.path.join(root, v, "Scripts" if WIN else "bin", "python.exe" if WIN else "python")
+        if root and os.path.isfile(p): return p
+    p = st_which("python") or st_which("python3")
+    if p: return p
+    if not getattr(sys, "frozen", False): return sys.executable
+    raise Exception("Python is not installed. Open the Toolchains tab and install it.")
+
+def st_need(c, label):
+    p = st_which(c)
+    if not p: raise Exception(label + " is not installed. Open the Toolchains tab and install it.")
+    return p
+
+def st_out(c, t=30):
+    """Like sh(), but reads UTF-8 (git, vswhere and most dev tools print UTF-8)."""
+    try:
+        p = subprocess.run(c, capture_output=True, timeout=t, creationflags=NW, env=st_env())
+        return (p.stdout + p.stderr).decode("utf-8", "replace").replace("\r\n", "\n")
+    except Exception as e: return str(e)
+
+def st_vs():
+    v = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    if not os.path.isfile(v): return []
+    try: return json.loads(st_out([v, "-all", "-prerelease", "-products", "*", "-format", "json", "-utf8"], 20))
+    except Exception: return []
+
+def st_vsfile(rel):
+    for i in st_vs():
+        p = os.path.join(i.get("installationPath", ""), rel)
+        if os.path.isfile(p): return p
+
+def st_detect():
+    st_path_refresh()
+    o = []
+    for n, c, a in (("Python", "python", "--version"), ("Node.js", "node", "--version"), ("npm", "npm", "--version"), (".NET SDK", "dotnet", "--version"),
+                    ("Git", "git", "--version"), ("Java (JDK)", "javac", "-version"), ("Go", "go", "version"), ("Rust", "rustc", "--version"),
+                    ("GCC (C/C++)", "g++", "--version"), ("GDB debugger", "gdb", "--version"), ("Clang", "clang", "--version"), ("CMake", "cmake", "--version")):
+        p = st_which(c) or (st_which("python3") if c == "python" else None)
+        o.append([n, (st_out([p, a], 20).strip().splitlines() or ["installed"])[0][:80] if p else "", p or ""])
+    for i in st_vs(): o.append([i.get("displayName", "Visual Studio"), i.get("installationVersion", ""), i.get("installationPath", "")])
+    dv = st_vsfile(r"VC\Auxiliary\Build\vcvarsall.bat")
+    o.append(["MSVC C++ compiler", "ready" if dv else "", dv or ""])
+    return o
+
+_VSW = "--passive --wait --norestart --includeRecommended"
+S_INST = {
+    "python": ("Python 3.13", "Python.Python.3.13", ""), "node": ("Node.js LTS (includes npm)", "OpenJS.NodeJS.LTS", ""),
+    "dotnet": (".NET 10 SDK (C#, F#)", "Microsoft.DotNet.SDK.10", ""), "git": ("Git", "Git.Git", ""),
+    "jdk": ("Java JDK 25", "Microsoft.OpenJDK.25", ""), "go": ("Go", "GoLang.Go", ""), "rust": ("Rust (rustup)", "Rustlang.Rustup", ""),
+    "gcc": ("GCC + GDB for C/C++ (WinLibs)", "BrechtSanders.WinLibs.POSIX.UCRT", ""), "cmake": ("CMake", "Kitware.CMake", ""),
+    "buildtools": ("MSVC C++ Build Tools (several GB)", "Microsoft.VisualStudio.BuildTools", _VSW + " --add Microsoft.VisualStudio.Workload.VCTools"),
+    "vs": ("Visual Studio Community with C++ and .NET desktop (10+ GB)", "Microsoft.VisualStudio.Community", _VSW + " --add Microsoft.VisualStudio.Workload.NativeDesktop --add Microsoft.VisualStudio.Workload.ManagedDesktop"),
+    "vscode": ("VS Code", "Microsoft.VisualStudioCode", "")}
+def st_install(ids):
+    return job([f"winget install -e --id {S_INST[k][1]} {WG}" + (f' --override "{S_INST[k][2]}"' if S_INST[k][2] else "") for k in ids if k in S_INST])
+
+# --- files ---
+def st_tree(p):
+    o = []
+    with os.scandir(p) as it:
+        for e in it:
+            try: d = e.is_dir()
+            except OSError: continue
+            if e.name != ".git": o.append([e.name, e.path, d])
+    return sorted(o, key=lambda x: (not x[2], x[0].lower()))[:1500]
+
+def st_walk(root, limit=6000):
+    n, end = 0, time.time() + 8
+    for d, ds, fs in os.walk(root):
+        ds[:] = [x for x in ds if x not in S_SKIP]
+        for f in fs:
+            yield os.path.join(d, f); n += 1
+            if n >= limit or time.time() > end: return
+
+def st_read(p):
+    if os.path.getsize(p) > 2e6: raise Exception("File too big for the editor (over 2 MB)")
+    with open(p, "rb") as h: raw = h.read()
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"): enc = "utf-16"
+    elif b"\x00" in raw[:4096]: raise Exception("This looks like a binary file")
+    else:
+        enc = "utf-8-sig" if raw[:3] == b"\xef\xbb\xbf" else "utf-8"
+        try: raw.decode(enc)
+        except UnicodeDecodeError: enc = "cp1252"
+    t = raw.decode(enc, "strict" if enc != "cp1252" else "replace")
+    return {"text": t.replace("\r\n", "\n"), "eol": "\r\n" if "\r\n" in t else "\n", "enc": enc, "mtime": str(os.stat(p).st_mtime_ns)}
+
+def st_save(b):
+    p = b["path"]
+    if b.get("mtime") and os.path.exists(p) and str(os.stat(p).st_mtime_ns) != b["mtime"] and not b.get("force"): return {"conflict": True}
+    t = b["text"].replace("\r\n", "\n").replace("\n", b.get("eol") or ("\r\n" if WIN else "\n"))
+    try: data = t.encode(b.get("enc") or "utf-8")
+    except UnicodeEncodeError: raise Exception("This file's old encoding cannot hold some of the new characters")
+    with open(p, "wb") as h: h.write(data)
+    o = {"mtime": str(os.stat(p).st_mtime_ns), "probs": []}
+    if p.lower().endswith((".py", ".pyw")):
+        try: compile(t.replace("\r\n", "\n"), p, "exec")
+        except SyntaxError as e: o["probs"] = [{"f": p, "l": e.lineno or 1, "c": e.offset or 1, "s": "error", "m": e.msg}]
+        except ValueError: pass
+    return o
+
+def st_child(parent, name):
+    if not name or name in (".", "..") or re.search(r'[\\/:*?"<>|\x00]', name): raise Exception("That is not a valid file name")
+    if not os.path.isdir(parent): raise Exception("Folder not found")
+    p = os.path.join(parent, name)
+    if os.path.exists(p): raise Exception("That name already exists")
+    return p
+
+def st_search(root, q, case):
+    if not q: return []
+    o, n = [], q if case else q.lower()
+    for p in st_walk(root):
+        try:
+            if os.path.getsize(p) > 1e6: continue
+            with open(p, "rb") as h: raw = h.read()
+            if b"\x00" in raw[:2048]: continue
+            for i, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+                if n in (line if case else line.lower()):
+                    o.append([p, i, line.strip()[:200]])
+                    if len(o) >= 500: return o
+        except OSError: pass
+    return o
+
+# --- project templates ---
+_CS = 'Console.Write("What is your name? ");\nvar name = Console.ReadLine();\nConsole.WriteLine($"Hello, {name}!");\n'
+S_TPL = {
+    "py": ("Python console app", "main.py", {"main.py": 'def main():\n    name = input("What is your name? ")\n    print(f"Hello, {name}!")\n\n\nif __name__ == "__main__":\n    main()\n', "requirements.txt": ""}),
+    "pygui": ("Python window app (tkinter)", "main.py", {"main.py": 'import tkinter as tk\n\nroot = tk.Tk()\nroot.title("My app")\nroot.geometry("360x200")\nlabel = tk.Label(root, text="Hello!")\nlabel.pack(pady=30)\ntk.Button(root, text="Click me", command=lambda: label.config(text="Clicked!")).pack()\nroot.mainloop()\n'}),
+    "node": ("Node.js app", "index.js", {"index.js": 'const name = process.argv[2] ?? "world";\nconsole.log(`Hello, ${name}!`);\n', "package.json": '{\n  "name": "app",\n  "version": "1.0.0",\n  "scripts": { "start": "node index.js" }\n}\n'}),
+    "web": ("Website (HTML, CSS, JS)", "index.html", {"index.html": '<!doctype html>\n<html>\n<head>\n  <meta charset="utf-8">\n  <title>My site</title>\n  <link rel="stylesheet" href="style.css">\n</head>\n<body>\n  <h1>Hello!</h1>\n  <button id="b">Click me</button>\n  <script src="app.js"></script>\n</body>\n</html>\n', "style.css": "body { font-family: system-ui, sans-serif; margin: 40px; background: #fff; color: #111; }\n", "app.js": 'document.getElementById("b").onclick = () => alert("It works");\n'}),
+    "c": ("C console app", "main.c", {"main.c": '#include <stdio.h>\n\nint main(void) {\n    printf("Hello from C!\\n");\n    return 0;\n}\n'}),
+    "cpp": ("C++ console app", "main.cpp", {"main.cpp": '#include <iostream>\n#include <string>\n\nint main() {\n    std::string name;\n    std::cout << "What is your name? " << std::flush;\n    std::getline(std::cin, name);\n    std::cout << "Hello, " << name << "!\\n";\n}\n'}),
+    "cs": ("C# console app (.NET)", "Program.cs", {"dotnet": "console", "Program.cs": _CS}),
+    "winforms": ("C# Windows Forms app (.NET)", "Form1.cs", {"dotnet": "winforms"}),
+    "wpf": ("C# WPF app (.NET)", "MainWindow.xaml", {"dotnet": "wpf"}),
+    "webapi": ("C# Web API (.NET)", "Program.cs", {"dotnet": "webapi"}),
+    "java": ("Java console app", "Main.java", {"Main.java": 'public class Main {\n    public static void main(String[] args) {\n        System.out.println("Hello from Java!");\n    }\n}\n'}),
+    "go": ("Go app", "main.go", {"main.go": 'package main\n\nimport "fmt"\n\nfunc main() {\n\tfmt.Println("Hello from Go!")\n}\n', "go.mod": "module app\n\ngo 1.22\n"}),
+    "rust": ("Rust app (Cargo)", "src/main.rs", {"src/main.rs": 'fn main() {\n    println!("Hello from Rust!");\n}\n', "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n'}),
+    "ps": ("PowerShell script", "script.ps1", {"script.ps1": '$name = "world"\nWrite-Output "Hello, $name!"\n'})}
+
+def st_new(parent, name, tpl):
+    if tpl not in S_TPL: raise Exception("Unknown template")
+    if not re.match(r"^[A-Za-z][\w.\-]{0,60}$", name or ""): raise Exception("Project names start with a letter and use letters, digits, . _ -")
+    parent = parent or os.path.join(os.path.expanduser("~"), "source", "repos")
+    os.makedirs(parent, exist_ok=True)
+    root, files = os.path.join(parent, name), S_TPL[tpl][2]
+    if os.path.exists(root) and os.listdir(root): raise Exception("That folder already exists and is not empty")
+    kind = files.get("dotnet")
+    if kind:
+        exe = st_need("dotnet", "The .NET SDK")
+        out = st_out([exe, "new", kind, "-n", name, "-o", root], 120)
+        if not glob.glob(os.path.join(root, "*.csproj")): raise Exception(out.strip()[-600:] or "dotnet new failed")
+    os.makedirs(root, exist_ok=True)
+    for rel, text in files.items():
+        if rel == "dotnet": continue
+        p = os.path.join(root, *rel.split("/")); os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as h: h.write(text)
+    main = os.path.join(root, *S_TPL[tpl][1].split("/"))
+    return {"root": root, "main": main if os.path.isfile(main) else ""}
+
+# --- process runner with live output and stdin ---
+S_PR = [
+    (re.compile(r'^\s*File "(?P<f>[^"<>]+)", line (?P<l>\d+)'), "py"),
+    (re.compile(r"^\s*(?:\d+>)?(?P<f>(?:[A-Za-z]:)?[^:()\n]+?)\((?P<l>\d+)(?:,(?P<c>\d+))?\)\s*:\s*(?:fatal )?(?P<s>error|warning)\s+(?P<m>.+?)(?:\s\[[^\]]+\])?$"), ""),
+    (re.compile(r"^\s*(?:vet: )?(?P<f>(?:[A-Za-z]:)?[^:\n]+?\.\w+):(?P<l>\d+):(?:(?P<c>\d+):)?\s*(?:(?:fatal )?(?P<s>error|warning)(?:\[\w+\])?:\s*)?(?P<m>.+)$"), ""),
+    (re.compile(r"^(?:file://)?(?P<f>(?:[A-Za-z]:)?[^:\n]+\.[cm]?[jt]s):(?P<l>\d+)$"), "py"),
+    (re.compile(r"^\s*--> (?P<f>.+?):(?P<l>\d+):(?P<c>\d+)\s*$"), "rs")]
+def st_problems(text, cwd):
+    o, seen, last, py = [], set(), ("error", ""), []
+    for line in text.splitlines():
+        h = re.match(r"^(error|warning)(?:\[\w+\])?: (.+)$", line)
+        if h: last = h.groups()
+        if py and re.match(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt|Warning)\b", line):
+            py[-1]["m"] = line[:300]; o.append(py[-1]); py = []
+        for rx, kind in S_PR:
+            m = rx.match(line)
+            if not m: continue
+            g = m.groupdict(); f = g["f"].strip()
+            f = os.path.normpath(f if os.path.isabs(f) else os.path.join(cwd, f))
+            if not os.path.isfile(f) or (g.get("m") or "").startswith("note:"): continue
+            x = {"f": f, "l": int(g["l"]), "c": int(g.get("c") or 1), "s": g.get("s") or (last[0] if kind == "rs" else "error"), "m": (g.get("m") or (last[1] if kind == "rs" else "")).strip()[:300]}
+            if kind == "py": py.append(x)
+            elif (f, x["l"], x["m"]) not in seen: seen.add((f, x["l"], x["m"])); o.append(x)
+            break
+    return o[:200]
+
+def st_emit(t):
+    with RLOCK:
+        RUN["out"] += t
+        if len(RUN["out"]) > 400000:
+            cut = len(RUN["out"]) - 300000; RUN["out"] = RUN["out"][cut:]; RUN["base"] += cut
+
+def st_killtree(p):
+    try:
+        root = psutil.Process(p.pid)
+        for c in root.children(recursive=True) + [root]:
+            try: c.kill()
+            except psutil.Error: pass
+    except psutil.Error: pass
+
+def st_env(extra=None):
+    e = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", DOTNET_NOLOGO="1", DOTNET_CLI_UI_LANGUAGE="en", VSLANG="1033", GIT_TERMINAL_PROMPT="0", GIT_PAGER="cat")
+    e.update(extra or {}); return e
+
+def st_start(steps, cwd, kind="run", env=None):
+    """steps: list of argv lists (or a string for the terminal). They run in order and stop at the first failure."""
+    with RLOCK:
+        if RUN["run"]: raise Exception("Something is already running. Press Stop first.")
+        RUN.update(id=RUN["id"] + 1, out="", base=0, run=True, code=None, p=None, probs=[], kind=kind, stop=False)
+    def w():
+        import codecs
+        code, whole = 0, []
+        try:
+            for c in steps:
+                if RUN["stop"]: break
+                if callable(c): c = c()
+                st_emit("> " + (c if isinstance(c, str) else " ".join(f'"{x}"' if " " in x else x for x in c)) + "\n")
+                p = subprocess.Popen(c, shell=isinstance(c, str), cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NW, env=st_env(env))
+                RUN["p"] = p
+                dec = codecs.getincrementaldecoder("utf-8")("replace")
+                for ch in iter(lambda: p.stdout.read1(4096), b""):
+                    t = dec.decode(ch).replace("\r\n", "\n"); whole.append(t); st_emit(t)
+                    if len(whole) > 4000: del whole[:2000]
+                code = p.wait()
+                if code: break
+        except Exception as e: st_emit(f"\n{e}\n"); code = -1
+        RUN["probs"] = st_problems("".join(whole), cwd)
+        st_emit(f"\n[{'stopped' if RUN['stop'] else 'finished'}, exit code {code}]\n")
+        RUN.update(run=False, code=code, p=None)
+    threading.Thread(target=w, daemon=True).start()
+    return {"id": RUN["id"]}
+
+def st_stop():
+    RUN["stop"] = True
+    if RUN["p"]: st_killtree(RUN["p"])
+    return {}
+
+def st_stdin(t):
+    p = RUN["p"]
+    if not (p and p.poll() is None): raise Exception("Nothing is waiting for input")
+    st_emit(t + "\n"); p.stdin.write((t + "\n").encode()); p.stdin.flush(); return {}
+
+def st_poll(since):
+    with RLOCK:
+        start = max(0, since - RUN["base"])
+        o = {"id": RUN["id"], "out": RUN["out"][start:], "next": RUN["base"] + len(RUN["out"]), "run": RUN["run"], "code": RUN["code"], "probs": RUN["probs"], "kind": RUN["kind"]}
+    o["dbg"] = {"on": DBG["on"], "seq": DBG["seq"], "state": DBG["state"], "rseq": DBG["rseq"], "reply": DBG["reply"]}
+    return o
+
+def st_args(s): return [a or b for a, b in re.findall(r'"([^"]*)"|(\S+)', s or "")]
+def st_exe(root, name): 
+    d = os.path.join(root, ".build"); os.makedirs(d, exist_ok=True)
+    return os.path.join(d, name + (".exe" if WIN else ""))
+
+def st_cc(root, f, args, action, debug=False):
+    cpp = not f.lower().endswith(".c")
+    exe, here = st_exe(root, os.path.splitext(os.path.basename(f))[0]), os.path.dirname(f)
+    def has_main(p):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as h: return bool(re.search(r"\b(int|void|auto)\s+w?[mM]ain\s*\(", h.read()))
+        except OSError: return False
+    src = [f] + [os.path.join(here, x) for x in sorted(os.listdir(here)) if x.lower().endswith((".c",) if not cpp else (".cpp", ".cc", ".cxx")) and os.path.join(here, x) != f and not has_main(os.path.join(here, x))]
+    gnu = st_which("g++" if cpp else "gcc") or st_which("clang++" if cpp else "clang")
+    vc = st_vsfile(r"VC\Auxiliary\Build\vcvarsall.bat")
+    if gnu: steps = [[gnu, "-g", "-O0", "-Wall", "-std=c++20" if cpp else "-std=c17", *src, "-o", exe]]
+    elif vc:
+        q = lambda s: '"' + s.replace("%", "%%") + '"'
+        bat, obj = os.path.join(root, ".build", "_cl.bat"), os.path.join(root, ".build") + os.sep
+        with open(bat, "w", encoding="utf-8") as h:
+            h.write("@echo off\nchcp 65001 >nul\ncall " + q(vc) + " x64 >nul\ncl /nologo /Zi /EHsc /W3 " + ("/std:c++20 " if cpp else "/std:c17 ") + " ".join(map(q, src))
+                    + " /Fe:" + q(exe) + " /Fo" + q(obj + os.sep) + " /Fd" + q(obj + os.sep) + "\n")
+        steps = [["cmd", "/c", bat]]
+    else: raise Exception("No C/C++ compiler found. Open the Toolchains tab and install GCC or the MSVC Build Tools.")
+    if debug:
+        gdb = st_need("gdb", "GDB (installed with the GCC toolchain)")
+        if not gnu: raise Exception("The console debugger needs GCC. For MSVC builds, use Open in Visual Studio.")
+        return steps, [gdb, "-q", "--args", exe, *args], exe
+    return steps + ([[exe, *args]] if action == "run" else []), None, exe
+
+def st_find_project(root):
+    for pat in ("*.sln", "*.slnx", "*.csproj", "*.fsproj", "*.vbproj", "*.vcxproj", "Cargo.toml", "go.mod", "CMakeLists.txt", "pom.xml", "package.json", "Makefile"):
+        m = sorted(glob.glob(os.path.join(glob.escape(root), pat)))
+        if m: return m[0]
+    return ""
+
+def st_newest_exe(root, config):
+    def find():
+        l = [p for p in glob.glob(os.path.join(glob.escape(root), "**", "*.exe"), recursive=True) if not re.search(r"[\\/](CMakeFiles|obj)[\\/]", p)]
+        pref = [p for p in l if config.lower() in p.lower().split(os.sep)] or l
+        if not pref: raise Exception("The build finished but no .exe was found")
+        return [max(pref, key=os.path.getmtime)]
+    return find
+
+def st_plan(root, f, action, args, config="Debug", use_proj=True):
+    """Returns (steps, cwd) for run / build / test / clean."""
+    proj, name = st_find_project(root) if use_proj else "", ""
+    if proj: name = os.path.basename(proj).lower()
+    if config not in ("Debug", "Release"): config = "Debug"
+    if name.endswith((".sln", ".slnx", ".csproj", ".fsproj", ".vbproj", ".vcxproj")):
+        cpp = name.endswith(".vcxproj") or (name.endswith((".sln", ".slnx")) and glob.glob(os.path.join(glob.escape(root), "**", "*.vcxproj"), recursive=True))
+        if cpp:
+            ms = st_vsfile(r"MSBuild\Current\Bin\MSBuild.exe")
+            if not ms: raise Exception("C++ projects need MSBuild. Install the MSVC Build Tools from the Toolchains tab.")
+            if action == "test": raise Exception("Run C++ tests from Visual Studio")
+            steps = [[ms, proj, "/m", "/nologo", f"/p:Configuration={config}", "/t:" + ("Clean" if action == "clean" else "Build")]]
+            if action == "run":
+                find = st_newest_exe(root, config); steps.append(lambda: find() + args)
+            return steps, root
+        d = st_need("dotnet", "The .NET SDK")
+        if action == "run":
+            ps_ = glob.glob(os.path.join(glob.escape(root), "*.*proj")) or [p for p in st_walk(root) if p.endswith(("proj",)) and p.endswith((".csproj", ".fsproj", ".vbproj"))]
+            if not ps_: raise Exception("No runnable .NET project found")
+            return [[d, "run", "--project", ps_[0], "-c", config, *(["--", *args] if args else [])]], root
+        return [[d, action, proj, *([] if action == "clean" else ["-c", config])]], root
+    if name == "cargo.toml":
+        c = st_need("cargo", "Rust")
+        return [[c, action, *(["--release"] if config == "Release" and action != "clean" else []), *(["--", *args] if args and action == "run" else [])]], root
+    if name == "go.mod":
+        g = st_need("go", "Go")
+        return [[g, *{"run": ["run", "."], "build": ["build", "./..."], "test": ["test", "./..."], "clean": ["clean"]}[action], *(args if action == "run" else [])]], root
+    if name == "cmakelists.txt":
+        c, b = st_need("cmake", "CMake"), os.path.join(root, "build")
+        if action == "clean": return [[c, "--build", b, "--target", "clean"]], root
+        steps = [[c, "-S", root, "-B", b, f"-DCMAKE_BUILD_TYPE={config}"], [c, "--build", b, "--config", config]]
+        if action == "test": steps.append([st_need("ctest", "CMake"), "--test-dir", b, "-C", config, "--output-on-failure"])
+        if action == "run":
+            find = st_newest_exe(b, config); steps.append(lambda: find() + args)
+        return steps, root
+    if name == "pom.xml":
+        m = st_need("mvn", "Maven")
+        return [[m, "-q", *{"run": ["compile", "exec:java"], "build": ["package"], "test": ["test"], "clean": ["clean"]}[action]]], root
+    ext = os.path.splitext(f)[1].lower()
+    if name == "package.json" and (action != "run" or ext not in (".js", ".mjs", ".cjs", ".ts", ".py")):
+        n = st_need("npm", "Node.js")
+        try:
+            with open(proj, encoding="utf-8") as h: sc = json.load(h).get("scripts", {})
+        except Exception: sc = {}
+        want = {"run": "start" if "start" in sc else "dev", "build": "build", "test": "test", "clean": "clean"}[action]
+        if want in sc: return [[n, "run", want]], root
+        if not f: raise Exception(f'package.json has no "{want}" script')
+    if name == "makefile" and action != "run": return [[st_need("make", "Make"), *([] if action == "build" else [action])]], root
+    if not f or not os.path.isfile(f): raise Exception("Open a file or a project folder first")
+    cwd, build = os.path.dirname(f), action == "build"
+    if action in ("test", "clean"):
+        if ext == ".py" and action == "test": return [[st_python(root), "-m", "unittest", "discover", "-v"]], root
+        if action == "clean": shutil.rmtree(os.path.join(root, ".build"), ignore_errors=True); return [[st_python(root), "-c", "print('Cleaned .build')"]], root
+        raise Exception("No tests are set up for this kind of file")
+    if ext in (".py", ".pyw"): return [[st_python(root), *(["-m", "py_compile", f] if build else ["-u", f, *args])]], cwd
+    if ext in (".js", ".mjs", ".cjs", ".ts"): return [[st_need("node", "Node.js"), *(["--check", f] if build else [f, *args])]], cwd
+    if ext in (".c", ".cpp", ".cc", ".cxx"): return st_cc(root, f, args, action)[0], cwd
+    if ext == ".cs": return [[st_need("dotnet", "The .NET 10 SDK"), *(["build", f] if build else ["run", f, *(["--", *args] if args else [])])]], cwd
+    if ext == ".java":
+        if build: return [[st_need("javac", "The Java JDK"), "-d", os.path.join(root, ".build"), f]], cwd
+        return [[st_need("java", "The Java JDK"), f, *args]], cwd
+    if ext == ".go": return [[st_need("go", "Go"), *(["build", "-o", st_exe(root, "app"), f] if build else ["run", f, *args])]], cwd
+    if ext == ".rs":
+        exe = st_exe(root, os.path.splitext(os.path.basename(f))[0])
+        return [[st_need("rustc", "Rust"), "-g", f, "-o", exe]] + ([] if build else [[exe, *args]]), cwd
+    if ext == ".ps1":
+        if build: raise Exception("PowerShell scripts do not need building")
+        return [[st_need("powershell", "PowerShell"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", f, *args]], cwd
+    if ext in (".bat", ".cmd") and WIN and not build: return [["cmd", "/c", f, *args]], cwd
+    if ext == ".sh" and not build: return [[st_need("bash", "Bash"), f, *args]], cwd
+    raise Exception(f"Don't know how to {action} a {ext or 'file without an extension'}")
+
+def st_external(steps, cwd):
+    if not WIN: raise Exception("External console is only available on Windows")
+    if any(callable(c) for c in steps): raise Exception("Turn off External console for this kind of project")
+    os.makedirs(SDIR, exist_ok=True)
+    bat = os.path.join(SDIR, "external.bat")
+    with open(bat, "w", encoding="utf-8") as h:
+        h.write("@echo off\nchcp 65001 >nul\n" + "".join("call " + subprocess.list2cmdline(c).replace("%", "%%") + "\nif errorlevel 1 goto end\n" for c in steps) + ":end\necho.\npause\n")
+    subprocess.Popen(["cmd", "/c", bat], cwd=cwd, creationflags=0x10, env=st_env())
+    return {"external": True}
+
+def st_term(cwd, c):
+    cwd = cwd if os.path.isdir(cwd or "") else os.path.expanduser("~")
+    c = c.strip()
+    if not c: raise Exception("Type a command")
+    m = re.match(r"^cd(?:\s+/d)?\s+(.+)$", c, re.I)
+    if m:
+        n = os.path.abspath(os.path.join(cwd, os.path.expanduser(m[1].strip().strip('"'))))
+        if not os.path.isdir(n): raise Exception("Folder not found")
+        return {"cwd": n}
+    st_start([["powershell", "-NoProfile", "-Command", c] if WIN else c], cwd, "term")
+    return {"cwd": cwd}
+
+# --- Python debugger (runs in your Python; talks back over a private loopback socket) ---
+S_DBG = r'''import bdb, sys, os, json, socket, traceback, types, reprlib
+sock = socket.create_connection(("127.0.0.1", int(os.environ.pop("TB_DBG_PORT"))))
+rf = sock.makefile("r", encoding="utf-8")
+def send(o): sock.sendall((json.dumps(o) + "\n").encode())
+send({"hello": os.environ.pop("TB_DBG_KEY")})
+R = reprlib.Repr(); R.maxstring = R.maxother = 200; R.maxlist = R.maxdict = R.maxtuple = R.maxset = 20
+def show(v):
+    try: return R.repr(v)
+    except Exception as e: return "<repr failed: %s>" % e
+cfg = json.loads(rf.readline())
+main, root = cfg["file"], os.path.normcase(cfg["root"]) + os.sep
+HERE = os.path.normcase(__file__)
+class D(bdb.Bdb):
+    started = False; frames = []
+    def mine(self, f):
+        n = os.path.normcase(f.f_code.co_filename)
+        return n == os.path.normcase(main) or (n.startswith(root) and "site-packages" not in n)
+    def internal(self, f): return f.f_code.co_filename in (bdb.__file__, __file__) or os.path.normcase(f.f_code.co_filename) == HERE
+    def user_line(self, f):
+        if self.internal(f): return self.set_continue()
+        if not self.started:
+            self.started = True
+            if not (cfg["stop"] or self.get_break(self.canonic(f.f_code.co_filename), f.f_lineno)): return self.set_continue()
+        if not self.mine(f): return self.set_return(f)
+        self.pause(f, "paused")
+    def user_return(self, f, value):
+        if f.f_back and not self.internal(f.f_back): self.set_step()
+    def bps(self, m):
+        self.clear_all_breaks()
+        for path, lines in m.items():
+            for n in lines: self.set_break(path, n)
+    def pause(self, f, why, tb=None):
+        fr = []
+        if tb:
+            while tb:
+                if not self.internal(tb.tb_frame): fr.append((tb.tb_frame, tb.tb_lineno))
+                tb = tb.tb_next
+            fr.reverse()
+        else:
+            x = f
+            while x and not self.internal(x): fr.append((x, x.f_lineno)); x = x.f_back
+        if not fr: return
+        def local(i):
+            d = fr[i][0].f_locals
+            return [[k, type(v).__name__, show(v)] for k, v in list(d.items())[:200] if not (k.startswith("__") and k.endswith("__"))]
+        send({"ev": "stop", "why": why, "file": fr[0][0].f_code.co_filename, "line": fr[0][1], "frame": 0,
+              "stack": [[x.f_code.co_name, x.f_code.co_filename, n] for x, n in fr], "locals": local(0)})
+        while True:
+            s = rf.readline()
+            if not s: os._exit(1)
+            m = json.loads(s); c = m["cmd"]
+            if c == "bps": self.bps(m["bps"]); continue
+            if c == "frame":
+                i = max(0, min(len(fr) - 1, int(m["i"])))
+                send({"ev": "frame", "frame": i, "locals": local(i)}); continue
+            if c == "eval":
+                x = fr[max(0, min(len(fr) - 1, int(m.get("i", 0))))][0]
+                try:
+                    try: r = show(eval(m["expr"], x.f_globals, x.f_locals))
+                    except SyntaxError: exec(m["expr"], x.f_globals, x.f_locals); r = "ok"
+                except BaseException as e: r = "%s: %s" % (type(e).__name__, e)
+                sys.stdout.flush(); send({"ev": "eval", "expr": m["expr"], "value": r}); continue
+            send({"ev": "go"})
+            if tb is None and why == "paused":
+                if c == "step": self.set_step()
+                elif c == "next": self.set_next(f)
+                elif c == "out": self.set_return(f)
+                elif c == "quit": self.set_quit()
+                else: self.set_continue()
+            return
+dbg = D()
+dbg.bps(cfg["bps"])
+mod = types.ModuleType("__main__"); mod.__file__ = main
+keep = sys.modules["__main__"]; sys.modules["__main__"] = mod
+sys.argv = [main] + cfg["args"]; sys.path[0] = os.path.dirname(main)
+code = 0
+try:
+    with open(main, "rb") as h: co = compile(h.read(), main, "exec")
+    dbg.run(co, mod.__dict__)
+except SystemExit as e: code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+except BaseException as e:
+    sys.settrace(None); code = 1
+    t = e.__traceback__
+    while t and t.tb_frame.f_code.co_filename in (bdb.__file__, __file__): t = t.tb_next
+    sys.stdout.flush(); traceback.print_exception(type(e), e, t); sys.stderr.flush()
+    if e.__traceback__ and not isinstance(e, SyntaxError): dbg.pause(None, "exception: %s: %s" % (type(e).__name__, str(e)[:200]), e.__traceback__)
+sys.stdout.flush()
+sys.exit(code)
+'''
+
+def st_bps(m): return {p: [int(n) for n in l] for p, l in (m or {}).items() if l}
+def st_debug_py(root, f, args, bps, stop):
+    py = st_python(root)
+    os.makedirs(SDIR, exist_ok=True)
+    helper = os.path.join(SDIR, "pydbg.py")
+    with open(helper, "w", encoding="utf-8") as h: h.write(S_DBG)
+    srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1); srv.settimeout(15)
+    key = secrets.token_hex(16)
+    try: st_start([[py, "-u", helper]], os.path.dirname(f), "debug", {"TB_DBG_PORT": str(srv.getsockname()[1]), "TB_DBG_KEY": key})
+    except Exception: srv.close(); raise
+    DBG.update(on=True, conn=None, state=None, seq=DBG["seq"] + 1, reply=None)
+    def w():
+        try:
+            c, _ = srv.accept(); c.settimeout(None)
+            r = c.makefile("r", encoding="utf-8")
+            if not secrets.compare_digest(json.loads(r.readline()).get("hello", ""), key): c.close(); return
+            c.sendall((json.dumps({"file": f, "root": root, "args": args, "bps": st_bps(bps), "stop": bool(stop)}) + "\n").encode())
+            DBG["conn"] = c
+            for line in r:
+                m = json.loads(line)
+                if m["ev"] == "stop": DBG["state"] = m; DBG["seq"] += 1
+                elif m["ev"] == "frame": DBG["state"] = dict(DBG["state"], frame=m["frame"], locals=m["locals"]); DBG["seq"] += 1
+                elif m["ev"] == "eval": DBG["reply"] = m; DBG["rseq"] += 1
+                elif m["ev"] == "go": DBG["state"] = None; DBG["seq"] += 1
+        except (OSError, ValueError): pass
+        finally:
+            srv.close(); DBG.update(on=False, conn=None, state=None, seq=DBG["seq"] + 1)
+    threading.Thread(target=w, daemon=True).start()
+    return {"mode": "py"}
+
+def st_debug(b):
+    root, f, args = b.get("root") or "", b.get("file") or "", st_args(b.get("args"))
+    if not os.path.isfile(f): raise Exception("Open the file you want to debug")
+    root = root if os.path.isdir(root) else os.path.dirname(f)
+    ext, bps = os.path.splitext(f)[1].lower(), st_bps(b.get("bps"))
+    if ext in (".py", ".pyw"): return st_debug_py(root, f, args, bps, b.get("stop"))
+    if ext in (".js", ".mjs", ".cjs", ".ts"):
+        st_start([[st_need("node", "Node.js"), "inspect", f, *args]], os.path.dirname(f), "debug")
+        return {"mode": "node", "init": [f"setBreakpoint({json.dumps(os.path.basename(p))}, {n})" for p, l in bps.items() for n in l]}
+    if ext in (".c", ".cpp", ".cc", ".cxx"):
+        steps, gdb, _ = st_cc(root, f, args, "build", True)
+        init = [f'break "{p}":{n}'.replace("\\", "/") for p, l in bps.items() for n in l] or ["break main"]
+        st_start(steps + [gdb[:1] + ["-q"] + [x for c in ["set pagination off", "set confirm off", *init, "run"] for x in ("-ex", c)] + gdb[2:]], os.path.dirname(f), "debug")
+        return {"mode": "gdb"}
+    raise Exception("Built-in debugging covers Python, JavaScript and C/C++ (GCC). For C# and other projects, use Open in Visual Studio.")
+
+def st_dbgcmd(b):
+    c = DBG["conn"]
+    if not c: raise Exception("The debugger is not running")
+    m = {"cmd": b["cmd"], "i": int(b.get("i", 0)), "expr": str(b.get("expr", "")), "bps": st_bps(b.get("bps"))}
+    if m["cmd"] != "bps" and not DBG["state"]: raise Exception("The program is running. Wait for a breakpoint, or press Stop.")
+    if m["cmd"] != "bps" or DBG["state"]: c.sendall((json.dumps(m) + "\n").encode())
+    return {}
+
+# --- git and packages ---
+def st_git(b):
+    git = st_need("git", "Git"); root, k, v = b.get("root") or "", b["k"], str(b.get("v", "")).strip()
+    if k == "clone":
+        if not re.match(r"^(https://|ssh://|git@)[\w.\-@:/~%+]+$", v): raise Exception("Paste an https or ssh repository address")
+        dest = b.get("dest") or os.path.join(os.path.expanduser("~"), "source", "repos")
+        os.makedirs(dest, exist_ok=True)
+        name = re.sub(r"\.git$", "", v.rstrip("/").split("/")[-1].split(":")[-1])
+        if not re.match(r"^\w[\w.\-]*$", name): raise Exception("Could not work out a folder name from that address")
+        st_start([[git, "clone", "--progress", "--", v, os.path.join(dest, name)]], dest, "git")
+        return {"root": os.path.join(dest, name)}
+    if not os.path.isdir(root): raise Exception("Open a folder first")
+    g = [git, "-c", "core.quotepath=off", "-C", root]
+    if k == "status":
+        top = st_out(g + ["rev-parse", "--show-toplevel"], 20).strip()
+        if not os.path.isdir(top): return {"repo": False}
+        r = st_out(g + ["status", "--porcelain=v1", "-b", "-z", "--untracked-files=all"], 30).split("\0")
+        files, i = [], 1
+        while i < len(r):
+            e = r[i]; i += 1
+            if len(e) < 4: continue
+            files.append([e[0], e[1], e[3:]])
+            if e[0] in "RC": i += 1
+        br = st_out(g + ["branch", "--format=%(refname:short)"], 20).split()
+        return {"repo": True, "top": os.path.normpath(top), "head": r[0].replace("## ", ""), "files": files[:500], "branches": br[:100], "log": st_out(g + ["log", "--oneline", "--decorate", "-25"], 20) if st_out(g + ["rev-list", "-n1", "--all"], 20).strip() else "No commits yet"}
+    top = st_out(g + ["rev-parse", "--show-toplevel"], 20).strip()
+    if os.path.isdir(top): g[-1] = top
+    if k == "init": return {"out": st_out(g + ["init"], 30)}
+    if k == "stage": return {"out": st_out(g + ["add", "-A", "--", v or "."], 60)}
+    if k == "unstage": return {"out": st_out(g + ["reset", "-q", "--", v or "."], 30)}
+    if k == "diff":
+        o = st_out(g + ["diff", "HEAD", "--", v or "."], 30)
+        if not o.strip() and v and os.path.isfile(os.path.join(g[-1], v)): o = "(new or unchanged file)\n" + st_read(os.path.join(g[-1], v))["text"][:20000]
+        return {"out": o[:200000]}
+    if k == "commit":
+        if not v: raise Exception("Type a commit message")
+        r = subprocess.run(g + ["commit", "-m", v], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=NW, env=st_env())
+        if r.returncode: raise Exception((r.stdout + r.stderr).strip()[-600:])
+        return {"out": r.stdout}
+    if k in ("switch", "newbranch"):
+        if not re.match(r"^[A-Za-z0-9_][\w./\-]*$", v): raise Exception("That is not a valid branch name")
+        return {"out": st_out(g + ["switch"] + (["-c"] if k == "newbranch" else []) + [v], 60)}
+    if k in ("pull", "push"): return st_start([g + ([k, "--progress"] if k == "pull" else ["push", "--progress", "-u", "origin", "HEAD"])], g[-1], "git")
+    raise Exception("Unknown git action")
+
+def st_pkg(b):
+    root, tool_, act, name = b.get("root") or "", b["tool"], b["act"], str(b.get("name", "")).strip()
+    if not os.path.isdir(root): raise Exception("Open a folder first")
+    if act in ("add", "remove") and not re.match(r"^@?[A-Za-z0-9][\w.\-/]*((==|@)[\w.\-]+)?$", name): raise Exception("Type one package name, for example requests or express@4")
+    if tool_ == "pip":
+        py = st_python(root)
+        if act == "venv": return st_start([[py, "-m", "venv", os.path.join(root, ".venv")]], root, "pkg")
+        c = {"add": [py, "-m", "pip", "install", name], "remove": [py, "-m", "pip", "uninstall", "-y", name], "list": [py, "-m", "pip", "list"], "restore": [py, "-m", "pip", "install", "-r", "requirements.txt"]}[act]
+    elif tool_ == "npm":
+        n = st_need("npm", "Node.js"); c = {"add": [n, "install", name], "remove": [n, "uninstall", name], "list": [n, "ls", "--depth=0"], "restore": [n, "install"]}[act]
+    elif tool_ == "dotnet":
+        d = st_need("dotnet", "The .NET SDK")
+        if act == "add" and "==" in name: raise Exception("For NuGet use name@version")
+        c = {"add": [d, "add", "package", name], "remove": [d, "remove", "package", name], "list": [d, "list", "package"], "restore": [d, "restore"]}[act]
+    elif tool_ == "cargo":
+        cg = st_need("cargo", "Rust"); c = {"add": [cg, "add", name], "remove": [cg, "remove", name], "list": [cg, "tree", "--depth", "1"], "restore": [cg, "fetch"]}[act]
+    else: raise Exception("Unknown package tool")
+    return st_start([c], root, "pkg")
+
+# --- static preview server for web projects: loopback only, secret path ---
+PREV = {"srv": None, "key": "", "root": ""}
+def st_preview(root, f):
+    from http.server import SimpleHTTPRequestHandler
+    root = os.path.abspath(root if os.path.isdir(root or "") and os.path.abspath(f).startswith(os.path.abspath(root) + os.sep) else os.path.dirname(f))
+    if not PREV["srv"]:
+        class P(SimpleHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def list_directory(self, path): self.send_error(404)
+            def end_headers(self): self.send_header("Cache-Control", "no-store"); super().end_headers()
+            def send_head(self):
+                pre = "/" + PREV["key"] + "/"
+                if self.headers.get("Host", "").split(":")[0] != "127.0.0.1" or not self.path.startswith(pre): self.send_error(403); return None
+                self.directory, self.path = PREV["root"], self.path[len(pre) - 1:]
+                real = os.path.realpath(self.translate_path(self.path))
+                if not (real + os.sep).startswith(os.path.realpath(PREV["root"]) + os.sep) or "/.git" in self.path: self.send_error(403); return None
+                return super().send_head()
+        PREV["srv"] = ThreadingHTTPServer(("127.0.0.1", 0), P)
+        threading.Thread(target=PREV["srv"].serve_forever, daemon=True).start()
+    if root != PREV["root"]: PREV.update(root=root, key=secrets.token_urlsafe(16))
+    from urllib.parse import quote
+    return {"url": f"http://127.0.0.1:{PREV['srv'].server_port}/{PREV['key']}/{quote(os.path.relpath(f, root).replace(os.sep, '/'))}"}
+
+def st_openext(root, k):
+    if not os.path.isdir(root): raise Exception("Open a folder first")
+    if k == "vs":
+        dv = st_vsfile(r"Common7\IDE\devenv.exe")
+        if not dv: raise Exception("Visual Studio is not installed. You can install it from the Toolchains tab.")
+        p = st_find_project(root)
+        subprocess.Popen([dv, p if p.lower().endswith((".sln", ".slnx", "proj")) else root])
+    elif k == "vscode":
+        c = st_which("code")
+        if not c: raise Exception("VS Code is not installed")
+        subprocess.Popen([c, root], creationflags=NW)
+    elif k == "explorer": os.startfile(root)
+    return {}
+
+def studio(b):
+    op, root = b.get("op"), b.get("root") or ""
+    if op == "init":
+        c = st_cfg()
+        return {"root": c.get("root", "") if os.path.isdir(c.get("root", "")) else "", "recent": [r for r in c.get("recent", []) if os.path.isdir(r)],
+                "tpl": [[k, v[0]] for k, v in S_TPL.items()], "inst": [[k, v[0]] for k, v in S_INST.items()], "home": os.path.expanduser("~"), "sep": os.sep, "admin": admin()}
+    if op == "open":
+        p = os.path.abspath(os.path.expandvars(os.path.expanduser(b["path"].strip().strip('"'))))
+        if os.path.isfile(p): return {"root": os.path.dirname(p), "file": p}
+        if not os.path.isdir(p): raise Exception("Folder not found")
+        st_cfg(root=p, recent=([p] + [r for r in st_cfg().get("recent", []) if r != p])[:8])
+        return {"root": p, "project": os.path.basename(st_find_project(p))}
+    if op == "tree": return st_tree(b["path"])
+    if op == "files": return list(st_walk(root))
+    if op == "read": return st_read(b["path"])
+    if op == "save": return st_save(b)
+    if op in ("newfile", "newdir"):
+        p = st_child(b["parent"], b["name"])
+        if op == "newdir": os.mkdir(p)
+        else: open(p, "x").close()
+        return {"path": p}
+    if op == "rename":
+        n = st_child(os.path.dirname(b["path"]), b["name"]); os.rename(b["path"], n); return {"path": n}
+    if op == "delete":
+        trash(os.path.abspath(b["path"])); return {}
+    if op == "search": return st_search(root, b.get("q", ""), b.get("case"))
+    if op == "new":
+        r = st_new(b.get("parent", ""), b.get("name", ""), b.get("tpl")); return r
+    if op == "run":
+        f, action = b.get("file") or "", b.get("action", "run")
+        if action not in ("run", "build", "test", "clean"): raise Exception("Unknown action")
+        r = root if os.path.isdir(root) else os.path.dirname(f)
+        if not os.path.isdir(r): raise Exception("Open a file or a project folder first")
+        one = b.get("target") == "file"
+        if one:
+            if not os.path.isfile(f): raise Exception("Open a file first")
+            if f.lower().endswith(".cs") and st_find_project(os.path.dirname(f)).lower().endswith("proj"): one = False; r = os.path.dirname(f)
+        steps, cwd = st_plan(r, f, action, st_args(b.get("args")), b.get("config") or "Debug", not one)
+        return st_external(steps, cwd) if b.get("external") and action == "run" else st_start(steps, cwd, action)
+    if op == "poll": return st_poll(int(b.get("since", 0)))
+    if op == "stdin": return st_stdin(str(b.get("text", "")))
+    if op == "stop": return st_stop()
+    if op == "term": return st_term(b.get("cwd"), b.get("cmd", ""))
+    if op == "debug": return st_debug(b)
+    if op == "dbg": return st_dbgcmd(b)
+    if op == "git": return st_git(b)
+    if op == "pkg": return st_pkg(b)
+    if op == "tools": return st_detect()
+    if op == "install": return st_install(b.get("ids", []))
+    if op == "preview": return st_preview(root, b["file"])
+    if op == "openext": return st_openext(root, b.get("k"))
+    raise Exception("Unknown studio action")
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send(self, o, code=200, ct="application/json"):
@@ -2004,6 +2732,7 @@ class H(BaseHTTPRequestHandler):
             elif r == "envset": o = envset(b["scope"], b["name"], b.get("value"))
             elif r == "apireq": o = apireq(b)
             elif r == "git": o = gitq(q("path"), q("k"))
+            elif r == "studio": o = studio(b)
             elif r == "tail": o = tail(q("path"))
             elif r == "games": o = games()
             elif r == "gamego": o = gamego(b["src"], b["id"])
@@ -2270,6 +2999,28 @@ textarea{line-height:1.55}
 .ntb button.run{animation:pulse 1s infinite}@keyframes pulse{50%{opacity:.55}}
 .nth{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px}.nsp{font:12px 'JetBrains Mono',Consolas,monospace;color:var(--accent-hex)}
 @media(max-width:760px){.ntl{width:100%}}
+#cs{display:flex;flex-direction:column;height:calc(100vh - 210px);min-height:520px;border:1px solid var(--border-subtle);border-radius:14px;overflow:hidden;background:var(--bg-card)}
+#cs.full{position:fixed;inset:0;height:auto;z-index:60;border-radius:0;background:var(--bg-elevated)}
+#cs button{padding:4px 10px;font-size:12px;border-radius:8px}#cs button:disabled{opacity:.4;cursor:default}#cs input,#cs select{padding:4px 8px;font-size:12px}
+.csbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--border-subtle)}.csbar i{width:1px;height:20px;background:var(--border-subtle)}.csbar label{font-size:12px;color:var(--text-secondary)}
+.csmain{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr);grid-template-rows:minmax(0,1fr);min-height:0}.csmain.dbg{grid-template-columns:220px minmax(0,1fr) 270px}
+.csside{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--border-subtle)}.csst{display:flex;flex-wrap:wrap;gap:2px;padding:4px;border-bottom:1px solid var(--border-subtle)}#cs .csst button,#cs .csbt button{border:0;background:none;color:var(--text-secondary);padding:3px 7px;font-size:11.5px}#cs .csst button.on,#cs .csbt button.on{color:var(--accent-hex);background:rgba(var(--accent-rgb),.14)}
+#csSide,#csDbg{flex:1;overflow:auto;min-height:0}#csDbg{border-left:1px solid var(--border-subtle)}
+.cspad{display:flex;flex-direction:column;gap:8px;padding:10px;font-size:12px}.csacts{display:flex;flex-wrap:wrap;gap:4px}#csSide>.csacts{padding:6px}
+.csroot{padding:4px 8px;font-size:11px;font-weight:700;text-transform:uppercase;cursor:pointer}.csf{padding:3px 8px;font-size:12.5px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.csf span{display:inline-block;width:13px;color:var(--text-secondary)}.csf:hover{background:rgba(148,163,184,.12)}.csf.on{color:var(--accent-hex)}.csf.sel{background:rgba(var(--accent-rgb),.16)}
+#csHits a,#csDbg a,.cswel a,.csq a{display:block;padding:4px 6px;border-radius:6px;cursor:pointer;font-size:12px;overflow:hidden}#csHits a:hover,#csDbg a:hover,#csDbg a.on,.cswel a:hover,.csq a:hover,.csq a.on,.cspr:hover{background:rgba(var(--accent-rgb),.14)}#csHits a span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-secondary)}
+.csg{display:flex;gap:6px;align-items:center}.csg code{color:#fbbf24;white-space:pre}.csg span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}.cslog{max-height:220px;overflow:auto;font-size:11px;color:var(--text-secondary)}
+.cstool{display:flex;flex-direction:column}.cstool small{color:var(--text-secondary);padding-left:22px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.csvars div{padding:3px 0;border-bottom:1px solid var(--border-subtle);word-break:break-all;font-size:11.5px}
+.cscenter{display:flex;flex-direction:column;min-width:0;min-height:0}#csTabs{display:flex;overflow-x:auto;min-height:31px;border-bottom:1px solid var(--border-subtle)}.cst{display:flex;gap:8px;align-items:center;padding:6px 10px;font-size:12px;cursor:pointer;white-space:nowrap;color:var(--text-secondary);border-right:1px solid var(--border-subtle)}.cst.on{color:var(--text-primary);box-shadow:inset 0 2px 0 var(--accent-hex);background:rgba(var(--accent-rgb),.08)}
+#csEd{flex:1;min-height:120px;position:relative}#csHost,#csWelcome{position:absolute;inset:0}#csWelcome{overflow:auto}.cswel{padding:28px;max-width:700px}
+#csHost{display:flex}#csGut{width:56px;overflow:hidden;padding:8px 0;text-align:right;font:12.5px/19px Consolas,monospace;color:var(--text-secondary);cursor:pointer;user-select:none;flex:none}#csGut div{padding-right:8px;position:relative;height:19px}#csGut div.b:before{content:"";position:absolute;left:6px;top:5px;width:10px;height:10px;border-radius:50%;background:#ef4444}#csGut div.h{background:rgba(251,191,36,.35);color:var(--text-primary)}#csGut div.e{color:#f87171;font-weight:700}#csGut div.w{color:#fbbf24;font-weight:700}
+#cs textarea#csTa{flex:1;min-width:0;resize:none;border:0;border-radius:0;box-shadow:none;padding:8px;font:13px/19px Consolas,monospace;tab-size:4;white-space:pre}
+.csbpg{background:#ef4444;border-radius:50%;width:11px!important;height:11px!important;margin:4px 0 0 4px}.csarrow{border-left:9px solid #fbbf24;border-top:6px solid transparent;border-bottom:6px solid transparent;width:0!important;height:0!important;margin:4px 0 0 5px}.csherem{background:rgba(251,191,36,.22)}
+.csbottom{height:38%;min-height:170px;display:flex;flex-direction:column;border-top:1px solid var(--border-subtle)}.csbt{display:flex;gap:4px;padding:4px 6px;border-bottom:1px solid var(--border-subtle)}.csbp{flex:1;overflow:auto;min-height:0;background:var(--bg)}.csbp pre{padding:8px 10px}.csbp iframe{width:100%;height:100%;border:0;background:#fff;display:block}.csbp .add{color:#34d399}.csbp .del{color:#f87171}
+.cspr{display:flex;gap:8px;padding:5px 10px;font-size:12px;cursor:pointer}.cspr span{flex:1}.cspr small{color:var(--text-secondary)}
+.csin{display:flex;gap:8px;align-items:center;padding:6px 8px;border-top:1px solid var(--border-subtle)}.csin input{flex:1}
+.csstat{display:flex;gap:14px;padding:3px 10px;font-size:11px;background:rgba(var(--accent-rgb),.16);white-space:nowrap;overflow:hidden}.csstat.run{background:rgba(251,146,60,.28)}
+.pal.csm{z-index:95}.csq{margin-top:8px}
 </style></head><body><header class="glass">
 <div class=hl><button id=xSbt class=ibtn title="Toggle sidebar"><i data-lucide="panel-left" class=ico>☰</i></button><div class=logo onclick="go('ov')"><i></i><i></i><i></i><i></i></div>
 <div style="min-width:0"><div style="display:flex;align-items:center;gap:8px"><span class=ttl onclick="go('ov')">Windows 11 Toolbox</span><span id=xCrumb class=crumb>Overview &amp; Health</span></div><div class=sub>Network, system &amp; file tools in one place</div></div></div>
@@ -2611,7 +3362,176 @@ const H1=[],H2=[],H3=[];const f=async()=>{const s=await api("stats"),g=await api
 $("s1").onclick=()=>api("stress",{op:"cpu",secs:+$("sd").value});$("s2").onclick=()=>api("stress",{op:"ram",secs:+$("sd").value,mb:+$("smb").value});$("sp2").onclick=()=>api("stress",{op:"stop"});f();const i=setInterval(()=>f().catch(()=>0),1500);return()=>clearInterval(i)}
 function om(el){el.innerHTML=`<div class=tb><input id=mn placeholder="Model name, e.g. llama3.2:3b" class=mono style=flex:1><button class=pri id=pl>Download</button><button id=rmv>Delete</button><button id=us>Use for Vision chat</button><button id=r>Refresh</button></div><div class=card><pre id=o>Loading...</pre></div><div class=card style="margin-top:14px"><pre id=jl class=sc style=height:120px></pre></div>`;
 const f=async()=>{$("o").textContent=await api("ollama",{op:"list"})};$("r").onclick=f;$("pl").onclick=()=>api("ollama",{op:"pull",name:$("mn").value});$("rmv").onclick=async()=>{if(confirm("Delete "+$("mn").value+"?")){toast(await api("ollama",{op:"rm",name:$("mn").value}));f()}};$("us").onclick=()=>{SVL("mdl",$("mn").value);toast("Vision chat will use "+$("mn").value)};f();const t=setInterval(()=>api("job").then(j=>{if(!j.run)f()}).catch(()=>0),8000),c=jl();return()=>{clearInterval(t);c()}}
+/* ================= v11 Code Studio ================= */
+const STU={ready:false,root:"",tabs:[],cur:-1,kids:{},open:new Set(),sel:null,side:"files",bottom:"output",out:"",next:0,id:0,run:false,probs:[],saveProbs:{},bps:null,dmode:null,dbg:null,dseq:-1,rseq:0,dlog:[],info:null,preview:"",hist:[],tcwd:"",full:false,q:"",hits:[],git:null,tools:null,done:0,target:"file",config:"Debug",args:"",ext:false};
+const S=(op,o={})=>api("studio",{op,root:STU.root,...o});
+const csBase=p=>p.split(/[\\/]/).pop(),csDir=p=>p.replace(/[\\/][^\\/]*$/,"")||p,csRel=p=>STU.root&&p.startsWith(STU.root)?p.slice(STU.root.length).replace(/^[\\/]/,""):p;
+const csLang=p=>({py:"python",pyw:"python",js:"javascript",mjs:"javascript",cjs:"javascript",jsx:"javascript",ts:"typescript",tsx:"typescript",json:"json",html:"html",htm:"html",css:"css",c:"c",h:"cpp",cpp:"cpp",cc:"cpp",cxx:"cpp",hpp:"cpp",cs:"csharp",java:"java",go:"go",rs:"rust",ps1:"powershell",bat:"bat",cmd:"bat",sh:"shell",md:"markdown",xml:"xml",xaml:"xml",csproj:"xml",vcxproj:"xml",sql:"sql",yml:"yaml",yaml:"yaml",toml:"ini",ini:"ini",php:"php",rb:"ruby",kt:"kotlin",lua:"lua"})[p.split(".").pop().toLowerCase()]||"plaintext";
+const csCur=()=>STU.tabs[STU.cur],csDirty=t=>t.text!==t.saved;
+addEventListener("beforeunload",e=>{if(STU.tabs.some(csDirty)){e.preventDefault();e.returnValue=""}});
+let MON=null;
+function csMonaco(){return MON||(MON=new Promise(res=>{const base="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/",s=document.createElement("script");let done=false;const fin=v=>{if(!done){done=true;if(!v)MON=null;res(v)}};setTimeout(()=>fin(null),8000);s.onerror=()=>fin(null);s.src=base+"vs/loader.js";
+s.onload=()=>{window.MonacoEnvironment={getWorkerUrl:()=>"data:text/javascript;charset=utf-8,"+encodeURIComponent(`self.MonacoEnvironment={baseUrl:'${base}'};importScripts('${base}vs/base/worker/workerMain.js');`)};require.config({paths:{vs:base+"vs"}});require(["vs/editor/editor.main"],()=>fin(window.monaco),()=>fin(null))};document.head.appendChild(s)}))}
+function csAsk(title,fields,ok="OK"){return new Promise(res=>{const d=document.createElement("div");d.className="pal csm";d.innerHTML=`<div class=card><b>${E(title)}</b>${fields.map((f,i)=>`<div class=sub style="margin:12px 0 4px">${E(f.l)}</div>${f.o?`<select data-i=${i} style=width:100%></select>`:`<input data-i=${i} class=mono style=width:100% spellcheck=false>`}`).join("")}<div class=tb style="margin:16px 0 0;justify-content:flex-end"><button data-x>Cancel</button><button class=pri data-ok>${E(ok)}</button></div></div>`;document.body.appendChild(d);
+const els=[...d.querySelectorAll("[data-i]")];els.forEach((e,i)=>{const f=fields[i];if(f.o)f.o.forEach(o=>e.add(new Option(o[1],o[0])));if(f.v!=null)e.value=f.v});
+const end=v=>{d.remove();res(v)},yes=()=>end(els.map(e=>e.value));d.querySelector("[data-x]").onclick=()=>end(null);d.querySelector("[data-ok]").onclick=yes;d.onkeydown=e=>{e.stopPropagation();if(e.key=="Escape")end(null);if(e.key=="Enter")yes()};(els[0]||d.querySelector("[data-ok]")).focus()})}
+
+function studioUI(el){
+STU.bps=STU.bps||LS("csbps",{});
+el.innerHTML=`<div id=cs class="${STU.full?"full":""}">
+<div class=csbar><button id=csOpen title="Open a folder or file">📂 Open</button><button id=csNewP>✨ New project</button><button id=csSaveB title="Ctrl+S">💾 Save</button><i></i>
+<select id=csTarget title="What to run"><option value=file>Current file<option value=project>Whole project</select><select id=csConf><option>Debug<option>Release</select><input id=csArgs class=mono placeholder="Program arguments" style=width:150px><label title="Run in a separate Windows console window"><input type=checkbox id=csExt> External console</label><i></i>
+<button class=pri id=csRun title="Ctrl+F5">▶ Run</button><button id=csDebug title="F5">🐞 Debug</button><button id=csBuild title="Ctrl+Shift+B">🔨 Build</button><button id=csTest>🧪 Test</button><button id=csClean>🧹 Clean</button><button id=csStop title="Shift+F5">■ Stop</button><i></i>
+<button data-ox=vs>Open in Visual Studio</button><button data-ox=vscode>VS Code</button><button data-ox=explorer title="Open folder in Explorer">🗀</button><button id=csFull title="Full screen">⛶</button></div>
+<div class=csmain><div class=csside><div class=csst>${[["files","Files"],["search","Search"],["git","Git"],["pkg","Packages"],["tools","Toolchains"]].map(x=>`<button data-side=${x[0]}>${x[1]}</button>`).join("")}</div><div id=csSide></div></div>
+<div class=cscenter><div id=csTabs></div><div id=csEd><div id=csHost></div><div id=csWelcome></div></div>
+<div class=csbottom><div class=csbt>${[["output","Output"],["problems","Problems"],["terminal","Terminal"],["preview","Preview"]].map(x=>`<button data-bt=${x[0]}>${x[1]}</button>`).join("")}<span style=flex:1></span><button id=csExplain title="Ask the local AI about this output">Explain with Vision</button><button id=csClear>Clear</button></div>
+<div id=csB_output class=csbp><pre id=csOut></pre></div><div id=csB_problems class=csbp></div><div id=csB_terminal class=csbp><pre id=csTOut></pre></div><div id=csB_preview class=csbp></div>
+<div class=csin><span id=csPrompt class=mono></span><input id=csIn class=mono spellcheck=false></div></div></div>
+<div id=csDbg style=display:none></div></div>
+<div class=csstat><span id=csStat></span><span style=flex:1></span><span id=csPos></span><span id=csLangL></span><span id=csEngine></span><span id=csAdm></span></div></div>`;
+const root=el.querySelector("#cs");let alive=true,mon=null,med=null,deco=[],ta=null,loading=false,timer=0;
+const q=s=>root.querySelector(s);
+
+/* ---- editor (Monaco, or a plain editor when offline) ---- */
+const bpsOf=p=>STU.bps[p]||[];
+const saveBps=()=>{SVL("csbps",STU.bps);if(STU.dmode=="py"&&STU.dbg&&STU.dbg.on&&STU.dbg.state)S("dbg",{cmd:"bps",bps:STU.bps}).catch(()=>0)};
+const curStop=()=>{const s=STU.dbg&&STU.dbg.state;return s?[s.stack[s.frame][1],s.stack[s.frame][2]]:null};
+const samePath=(a,b)=>a.replace(/\\/g,"/").toLowerCase()==b.replace(/\\/g,"/").toLowerCase();
+function toggleBp(line){const t=csCur();if(!t)return;const l=new Set(bpsOf(t.path));l.has(line)?l.delete(line):l.add(line);STU.bps[t.path]=[...l].sort((a,b)=>a-b);if(!l.size)delete STU.bps[t.path];saveBps();paint();dbgPanel()}
+const probsFor=p=>[...STU.probs,...(STU.saveProbs[p]||[])].filter(x=>samePath(x.f,p));
+function paint(){const t=csCur();if(!t)return;const st=curStop(),here=st&&samePath(st[0],t.path)?st[1]:0;
+if(med&&t.model){const R=n=>new mon.Range(n,1,n,1);deco=med.deltaDecorations(deco,[...bpsOf(t.path).map(n=>({range:R(n),options:{glyphMarginClassName:"csbpg",stickiness:1}})),...(here?[{range:R(here),options:{isWholeLine:true,className:"csherem",glyphMarginClassName:"csarrow"}}]:[])]);
+mon.editor.setModelMarkers(t.model,"tb",probsFor(t.path).map(x=>{const n=Math.min(Math.max(1,x.l),t.model.getLineCount());return{startLineNumber:n,startColumn:x.c,endLineNumber:n,endColumn:t.model.getLineMaxColumn(n),message:x.m,severity:x.s=="warning"?4:8}}))}
+else if(ta){const n=ta.value.split("\n").length,b=new Set(bpsOf(t.path)),pr=new Map(probsFor(t.path).map(x=>[x.l,x]));q("#csGut").innerHTML=Array.from({length:n},(_,i)=>{const k=i+1,p=pr.get(k);return `<div data-n=${k} class="${b.has(k)?"b ":""}${here==k?"h ":""}${p?(p.s=="warning"?"w":"e"):""}" ${p?`title="${E(p.m).replace(/"/g,"&quot;")}"`:""}>${k}</div>`}).join("");q("#csGut").scrollTop=ta.scrollTop}}
+function pos(l,c){q("#csPos").textContent=csCur()?`Ln ${l}, Col ${c}`:""}
+function changed(v){const t=csCur();if(!t||loading)return;const was=csDirty(t);t.text=v;if(was!=csDirty(t))tabs()}
+function show(){const t=csCur();q("#csWelcome").style.display=t?"none":"";q("#csHost").style.display=t?"":"none";q("#csLangL").textContent=t?csLang(t.path):"";tabs();
+if(!t){welcome();pos();return}loading=true;
+if(med){if(!t.model)t.model=mon.editor.createModel(t.text,csLang(t.path));if(!t.sub)t.sub=t.model.onDidChangeContent(()=>{if(loading)return;if(csCur()===t){changed(t.model.getValue());const l=bpsOf(t.path);if(l.length){const now=med.getModel()===t.model?deco.map(i=>t.model.getDecorationRange(i)):[];const moved=[...new Set(now.slice(0,l.length).filter(Boolean).map(r=>r.startLineNumber))];if(moved.length&&moved.join()!=l.join()){STU.bps[t.path]=moved;SVL("csbps",STU.bps)}}}else t.text=t.model.getValue()});deco=med.deltaDecorations(deco,[]);med.setModel(t.model);if(t.view)med.restoreViewState(t.view);const p=med.getPosition();pos(p.lineNumber,p.column);med.focus()}
+else if(ta){ta.value=t.text;ta.scrollTop=t.scroll||0;pos(1,1)}
+loading=false;paint()}
+const keepView=()=>{const t=csCur();if(!t)return;if(med&&t.model)t.view=med.saveViewState();else if(ta)t.scroll=ta.scrollTop};
+function pick(i){keepView();STU.cur=i;show();tree()}
+function jump(line,col=1){const t=csCur();if(!t)return;if(med){med.revealLineInCenter(line);med.setPosition({lineNumber:line,column:col});med.focus()}else if(ta){const L=ta.value.split("\n"),a=L.slice(0,line-1).reduce((n,x)=>n+x.length+1,0);ta.focus();ta.setSelectionRange(a+col-1,a+col-1);ta.scrollTop=Math.max(0,(line-8)*19);pos(line,col)}}
+const curLine=()=>med?med.getPosition().lineNumber:ta?ta.value.slice(0,ta.selectionStart).split("\n").length:1;
+async function openFile(path,line,col){let i=STU.tabs.findIndex(t=>samePath(t.path,path));if(i<0){const r=await S("read",{path});i=STU.tabs.findIndex(t=>samePath(t.path,path));if(i<0){STU.tabs.push({path,text:r.text,saved:r.text,mtime:r.mtime,eol:r.eol,enc:r.enc});i=STU.tabs.length-1}}if(!alive)return;if(i!=STU.cur)pick(i);else show();if(line)jump(line,col);persist()}
+const persist=()=>SVL("cssession",{tabs:STU.tabs.map(t=>t.path),cur:STU.cur});
+function closeTab(i){const t=STU.tabs[i];if(csDirty(t)&&!confirm("Discard unsaved changes in "+csBase(t.path)+"?"))return;keepView();if(med&&med.getModel()===t.model)med.setModel(null);t.model&&t.model.dispose();STU.tabs.splice(i,1);if(STU.cur>i||STU.cur>=STU.tabs.length)STU.cur--;if(STU.cur<0&&STU.tabs.length)STU.cur=0;show();persist()}
+function tabs(){const b=q("#csTabs");b.innerHTML=STU.tabs.map((t,i)=>`<div class="cst ${i==STU.cur?"on":""}" data-i=${i} title="${E(t.path).replace(/"/g,"&quot;")}"><span>${E(csBase(t.path))}${csDirty(t)?" ●":""}</span><b data-c=${i}>×</b></div>`).join("");b.querySelectorAll(".cst").forEach(d=>{d.onclick=e=>e.target.dataset.c!=null?closeTab(+e.target.dataset.c):pick(+d.dataset.i);d.onauxclick=e=>{if(e.button==1)closeTab(+d.dataset.i)}})}
+async function save(t=csCur()){if(!t)return;const text=t.text;let r=await S("save",{path:t.path,text,mtime:t.mtime,eol:t.eol,enc:t.enc});if(r.conflict){if(!confirm(csBase(t.path)+" changed on disk. Overwrite it with your version?"))throw "conflict";r=await S("save",{path:t.path,text,eol:t.eol,enc:t.enc,force:true})}t.mtime=r.mtime;t.saved=text;STU.saveProbs[t.path]=r.probs;tabs();paint();problems()}
+const saveAll=async()=>{for(const t of STU.tabs)if(csDirty(t))await save(t)};
+async function reload(){for(const t of [...STU.tabs]){if(csDirty(t))continue;try{const r=await fetch("/api/studio",{method:"POST",headers:{"X-Token":T,"Content-Type":"application/json"},body:JSON.stringify({op:"read",path:t.path})}).then(r=>r.json());if(r.error||r.mtime==t.mtime)continue;t.text=t.saved=r.text;t.mtime=r.mtime;if(t.model){loading=true;t.model.setValue(r.text);loading=false}if(t===csCur())show()}catch{}}}
+
+/* ---- welcome, open, new project ---- */
+function welcome(){const w=q("#csWelcome"),r=(STU.info&&STU.info.recent)||[];w.innerHTML=`<div class=cswel><h2>Code Studio</h2><div class=sub>Write, run, debug and ship code without leaving the toolbox.</div><div class=tb style="margin:16px 0"><button class=pri data-w=new>✨ New project</button><button data-w=open>📂 Open folder or file</button><button data-w=clone>⬇ Clone a repository</button><button data-w=tools>🧰 Install compilers</button></div>${r.length?`<b>Recent</b>${r.map((p,i)=>`<a data-r=${i} class=mono>${E(p)}</a>`).join("")}`:""}<div class=sub style=margin-top:16px>F5 debug · Ctrl+F5 run · F9 breakpoint · F10 step over · F11 step into · Ctrl+Shift+B build · Ctrl+P go to file</div></div>`;
+w.querySelectorAll("[data-w]").forEach(b=>b.onclick=()=>({new:newProject,open:openDialog,clone,tools:()=>side("tools")})[b.dataset.w]());w.querySelectorAll("[data-r]").forEach(a=>a.onclick=()=>openPath(r[+a.dataset.r]))}
+async function openPath(path){const r=await S("open",{path});if(!r.root)return;if(r.file){if(!STU.root)await setRoot(r.root);return openFile(r.file)}await setRoot(r.root,!!r.project)}
+async function setRoot(p,proj){STU.root=p;STU.tcwd=p;STU.kids={};STU.open=new Set();STU.sel=null;STU.git=null;STU.hits=[];STU.probs=[];STU.saveProbs={};problems();if(proj!=null){STU.target=proj?"project":"file";q("#csTarget").value=STU.target}status();prompt_();await side("files")}
+async function openDialog(){const r=await csAsk("Open folder or file",[{l:"Full path",v:STU.root||(STU.info&&STU.info.home)}],"Open");if(r&&r[0])openPath(r[0])}
+async function newProject(){const r=await csAsk("New project",[{l:"Template",o:STU.info.tpl},{l:"Name",v:"MyApp"},{l:"Create inside (blank = your source\\repos folder)",v:""}],"Create");if(!r)return;toast("Creating "+r[1]+"...");const p=await S("new",{tpl:r[0],name:r[1],parent:r[2]});await openPath(p.root);STU.target=["web","py","pygui","c","cpp","java","ps"].includes(r[0])?"file":"project";q("#csTarget").value=STU.target;if(p.main)await openFile(p.main)}
+async function clone(){const r=await csAsk("Clone a Git repository",[{l:"Repository address (https or ssh)",v:""},{l:"Into folder (blank = your source\\repos folder)",v:""}],"Clone");if(!r)return;const o=await S("git",{k:"clone",v:r[0],dest:r[1]});STU.pending=o.root;bottom("output");poll(true)}
+
+/* ---- side panels ---- */
+async function side(k){STU.side=k;root.querySelectorAll("[data-side]").forEach(b=>b.classList.toggle("on",b.dataset.side==k));const p=q("#csSide");
+if(k=="files"){p.innerHTML=`<div class=csacts><button data-a=newfile title="New file">＋ File</button><button data-a=newdir title="New folder">＋ Folder</button><button data-a=rename>Rename</button><button data-a=delete>Delete</button><button data-a=refresh title=Refresh>⟳</button></div><div id=csTree></div>`;p.querySelectorAll("[data-a]").forEach(b=>b.onclick=()=>fileAct(b.dataset.a));await tree(true)}
+else if(k=="search"){p.innerHTML=`<div class=cspad><input id=csQ placeholder="Search in all files" style=width:100%><label class=sub><input type=checkbox id=csCase> Match case</label><div id=csHits></div></div>`;const i=q("#csQ");i.value=STU.q;const draw=()=>{q("#csHits").innerHTML=STU.hits.map((h,n)=>`<a data-h=${n}><b>${E(csRel(h[0]))}:${h[1]}</b><span class=mono>${E(h[2])}</span></a>`).join("")||(STU.q?"<div class=sub>No matches</div>":"");q("#csHits").querySelectorAll("a").forEach(a=>a.onclick=()=>{const h=STU.hits[+a.dataset.h];openFile(h[0],h[1])})};i.onkeydown=async e=>{if(e.key!="Enter")return;if(!STU.root)return toast("Open a folder first");STU.q=i.value;await saveAll();STU.hits=await S("search",{q:i.value,case:q("#csCase").checked});draw()};draw();i.focus()}
+else if(k=="git")gitPanel();else if(k=="pkg")pkgPanel();else toolsPanel()}
+async function kids(p){STU.kids[p]=await S("tree",{path:p})}
+async function tree(fresh){const box=q("#csTree");if(!box)return;if(!STU.root){box.innerHTML=`<div class="cspad sub">No folder is open.</div>`;return}if(fresh){for(const p of [STU.root,...STU.open]){try{await kids(p)}catch{STU.open.delete(p)}}}if(!STU.kids[STU.root])await kids(STU.root);if(!alive||!q("#csTree"))return;
+const flat=[],walk=(p,d)=>(STU.kids[p]||[]).forEach(x=>{flat.push([x,d]);if(x[2]&&STU.open.has(x[1]))walk(x[1],d+1)});walk(STU.root,0);const c=csCur();
+q("#csTree").innerHTML=`<div class=csroot title="${E(STU.root).replace(/"/g,"&quot;")}">${E(csBase(STU.root)||STU.root)}</div>`+flat.map(([x,d],i)=>`<div class="csf ${STU.sel&&STU.sel[1]==x[1]?"sel":""} ${c&&c.path==x[1]?"on":""}" data-i=${i} style="padding-left:${8+d*13}px"><span>${x[2]?(STU.open.has(x[1])?"▾":"▸"):"·"}</span>${E(x[0])}</div>`).join("");
+q("#csTree").querySelectorAll(".csf").forEach(r=>r.onclick=async()=>{const x=flat[+r.dataset.i][0];STU.sel=x;if(x[2]){if(STU.open.has(x[1]))STU.open.delete(x[1]);else{await kids(x[1]);STU.open.add(x[1])}tree()}else{await tree();openFile(x[1])}});q("#csTree .csroot").onclick=()=>{STU.sel=null;tree()}}
+async function fileAct(a){if(!STU.root)return toast("Open a folder first");if(a=="refresh"){await tree(true);return reload()}const s=STU.sel,parent=s?(s[2]?s[1]:csDir(s[1])):STU.root;
+if(a=="newfile"||a=="newdir"){const r=await csAsk(a=="newfile"?"New file in "+csBase(parent):"New folder in "+csBase(parent),[{l:"Name",v:""}],"Create");if(!r)return;const o=await S(a,{parent,name:r[0]});if(parent!=STU.root)STU.open.add(parent);await tree(true);if(a=="newfile")openFile(o.path);return}
+if(!s)return toast("Select a file or folder first");const inside=t=>t.path==s[1]||t.path.startsWith(s[1]+STU.info.sep);
+if(STU.tabs.some(t=>inside(t)&&csDirty(t)))return toast("Save your changes first");
+if(a=="rename"){const r=await csAsk("Rename "+s[0],[{l:"New name",v:s[0]}],"Rename");if(!r)return;await S("rename",{path:s[1],name:r[0]})}else{if(!confirm("Move "+s[0]+" to the Recycle Bin?"))return;await S("delete",{path:s[1]})}
+for(let i=STU.tabs.length-1;i>=0;i--)if(inside(STU.tabs[i]))closeTab(i);STU.open.delete(s[1]);STU.sel=null;tree(true)}
+async function quickOpen(){if(!STU.root)return openDialog();const all=await S("files"),d=document.createElement("div");d.className="pal csm";d.innerHTML=`<div class=card style="width:min(620px,92vw)"><input placeholder="Go to file..." style=width:100% spellcheck=false><div class=csq></div></div>`;document.body.appendChild(d);const i=d.querySelector("input"),l=d.querySelector(".csq");let m=[],n=0;
+const draw=()=>{const t=i.value.toLowerCase().replace(/\s/g,"");m=all.filter(p=>{let k=0;const s=csRel(p).toLowerCase();for(const ch of t){k=s.indexOf(ch,k)+1;if(!k)return false}return true}).sort((a,b)=>(csBase(b).toLowerCase().includes(t)-csBase(a).toLowerCase().includes(t))||a.length-b.length).slice(0,14);n=Math.min(n,Math.max(0,m.length-1));l.innerHTML=m.map((p,k)=>`<a data-k=${k} class="mono ${k==n?"on":""}">${E(csRel(p))}</a>`).join("")||"<div class=sub>No files</div>";l.querySelectorAll("a").forEach(a=>a.onclick=()=>go_(+a.dataset.k))};
+const go_=k=>{d.remove();if(m[k])openFile(m[k])};i.oninput=()=>{n=0;draw()};d.onclick=e=>{if(e.target===d)d.remove()};d.onkeydown=e=>{e.stopPropagation();if(e.key=="Escape")d.remove();else if(e.key=="Enter")go_(n);else if(e.key=="ArrowDown"||e.key=="ArrowUp"){e.preventDefault();n=(n+(e.key=="ArrowDown"?1:-1)+m.length)%Math.max(1,m.length);draw()}};draw();i.focus()}
+
+/* ---- git ---- */
+async function gitPanel(){const p=q("#csSide");if(!STU.root){p.innerHTML=`<div class=cspad><div class=sub>Open a folder, or clone a repository.</div><button id=gcl>Clone</button></div>`;q("#gcl").onclick=clone;return}
+p.innerHTML=`<div class="cspad sub">Reading repository...</div>`;let g;try{g=await S("git",{k:"status"})}catch{p.innerHTML=`<div class=cspad><button id=gtl>Install Git</button></div>`;q("#gtl").onclick=()=>side("tools");return}if(!alive||STU.side!="git")return;STU.git=g;
+if(!g.repo){p.innerHTML=`<div class=cspad><div class=sub>This folder is not a Git repository.</div><button class=pri id=gin>Initialize repository</button><button id=gcl>Clone another</button></div>`;q("#gin").onclick=async()=>{await S("git",{k:"init"});gitPanel()};q("#gcl").onclick=clone;return}
+p.innerHTML=`<div class=cspad><div class=mono>${E(g.head)}</div><div class=csacts><button data-g=pull>⬇ Pull</button><button data-g=push>⬆ Push</button><button data-g=switch>Switch</button><button data-g=newbranch>New branch</button><button data-g=refresh>⟳</button></div><textarea id=gmsg placeholder="Commit message" rows=2 style=width:100%></textarea><div class=csacts><button data-g=stageall>Stage all</button><button class=pri data-g=commit>Commit</button></div><b>Changes (${g.files.length})</b><div id=gfiles>${g.files.map((f,i)=>`<div class=csg data-i=${i}><code>${E(f[0]+f[1])}</code><span title="Show diff">${E(f[2])}</span><button data-f=${i}>${f[0]!=" "&&f[0]!="?"?"−":"＋"}</button></div>`).join("")||"<div class=sub>Nothing changed</div>"}</div><b>History</b><pre class=cslog>${E(g.log)}</pre></div>`;
+p.querySelectorAll(".csg span").forEach(s=>s.onclick=async()=>{const r=await S("git",{k:"diff",v:g.files[+s.parentNode.dataset.i][2]});STU.out=r.out;diffView=true;bottom("output");output()});
+p.querySelectorAll("[data-f]").forEach(b=>b.onclick=async()=>{const f=g.files[+b.dataset.f];await saveAll();await S("git",{k:f[0]!=" "&&f[0]!="?"?"unstage":"stage",v:f[2]});gitPanel()});
+p.querySelectorAll("[data-g]").forEach(b=>b.onclick=async()=>{const k=b.dataset.g;if(k=="refresh")return gitPanel();await saveAll();if(k=="pull"||k=="push"){await S("git",{k});bottom("output");return poll(true)}
+if(k=="stageall")await S("git",{k:"stage"});else if(k=="commit"){await S("git",{k,v:q("#gmsg").value});toast("Committed")}else{const r=await csAsk(k=="switch"?"Switch branch":"New branch",[k=="switch"?{l:"Branch",o:g.branches.map(x=>[x,x])}:{l:"Branch name",v:""}]);if(!r)return;await S("git",{k,v:r[0]});await reload()}gitPanel()})}
+
+/* ---- packages ---- */
+function pkgPanel(){const p=q("#csSide");p.innerHTML=`<div class=cspad><b>Packages</b><select id=pt style=width:100%><option value=pip>Python (pip)<option value=npm>JavaScript (npm)<option value=dotnet>.NET (NuGet)<option value=cargo>Rust (Cargo)</select><input id=pn class=mono placeholder="Package name" style=width:100%><div class=csacts><button class=pri data-p=add>Install</button><button data-p=remove>Uninstall</button><button data-p=list>List</button><button data-p=restore title="Install everything the project asks for">Restore all</button></div><button data-p=venv>Create Python virtual environment (.venv)</button><div class=sub>Python uses the project's .venv when there is one.</div></div>`;
+const t=csCur(),l=t?csLang(t.path):"";q("#pt").value=l=="csharp"?"dotnet":l=="rust"?"cargo":/script/.test(l)?"npm":"pip";
+p.querySelectorAll("[data-p]").forEach(b=>b.onclick=async()=>{if(!STU.root)return toast("Open a folder first");const act=b.dataset.p;await saveAll();await S("pkg",{tool:act=="venv"?"pip":q("#pt").value,act,name:q("#pn").value});bottom("output");poll(true)})}
+
+/* ---- toolchains ---- */
+async function toolsPanel(force){const p=q("#csSide");const draw=()=>{p.innerHTML=`<div class=cspad><b>Installed</b>${STU.tools?STU.tools.map(t=>`<div class=cstool title="${E(t[2]).replace(/"/g,"&quot;")}"><span>${t[1]?"✅":"⚪"} ${E(t[0])}</span><small>${E(t[1]||"not found")}</small></div>`).join(""):"<div class=sub>Checking...</div>"}<button id=tr>Check again</button><b>Install with winget</b>${STU.info.inst.map(i=>`<label><input type=checkbox value=${i[0]}> ${E(i[1])}</label>`).join("")}<button class=pri id=ti>Install selected</button><pre id=tj class=cslog></pre></div>`;
+q("#tr").onclick=()=>toolsPanel(true);q("#ti").onclick=async()=>{const ids=[...p.querySelectorAll("input:checked")].map(c=>c.value);if(!ids.length)return toast("Tick something to install");if(!confirm("Download and install "+ids.length+" item(s)? Large ones can take a long time."))return;await S("install",{ids});watchJob()}};
+draw();if(force||!STU.tools){STU.tools=null;draw();STU.tools=await S("tools");if(alive&&STU.side=="tools")draw()}api("job").then(j=>{if(j.run)watchJob()})}
+let jobT=0;function watchJob(){clearInterval(jobT);jobT=setInterval(async()=>{const j=await api("job"),o=q("#tj");if(!alive||!o)return clearInterval(jobT);o.textContent=j.log.slice(-3000);o.scrollTop=1e9;if(!j.run){clearInterval(jobT);toast("Installer finished","Check the log, then press Check again");STU.tools=null}},1000)}
+
+/* ---- bottom panel ---- */
+let diffView=false;
+function bottom(k){STU.bottom=k;root.querySelectorAll("[data-bt]").forEach(b=>b.classList.toggle("on",b.dataset.bt==k));["output","problems","terminal","preview"].forEach(x=>q("#csB_"+x).style.display=x==k?"":"none");q(".csin").style.display=k=="output"||k=="terminal"?"":"none";prompt_();if(k=="preview")preview();output();problems()}
+function prompt_(){const t=STU.bottom=="terminal";q("#csPrompt").textContent=t?(csBase(STU.tcwd||"")||"~")+" >":"input >";q("#csIn").placeholder=t?(STU.run?"Type input for the running command":"Type a command and press Enter"):"Type input for your program and press Enter"}
+function output(){for(const id of ["#csOut","#csTOut"]){const o=q(id),end=o.parentNode.scrollHeight-o.parentNode.scrollTop-o.parentNode.clientHeight<40;if(o.textContent!==STU.out){if(diffView)o.innerHTML=STU.out.split("\n").map(l=>`<span class="${l[0]=="+"?"add":l[0]=="-"?"del":""}">${E(l)}</span>`).join("\n");else o.textContent=STU.out||"Output appears here.";if(end)o.parentNode.scrollTop=1e9}}}
+function problems(){const all=[...STU.probs,...Object.values(STU.saveProbs).flat()],b=root.querySelector('[data-bt=problems]');b.textContent="Problems"+(all.length?` (${all.length})`:"");q("#csB_problems").innerHTML=all.map((x,i)=>`<a class=cspr data-i=${i}>${x.s=="warning"?"⚠":"⛔"} <span>${E(x.m)}</span><small class=mono>${E(csRel(x.f))}:${x.l}</small></a>`).join("")||`<div class="cspad sub">No problems found.</div>`;q("#csB_problems").querySelectorAll("a").forEach(a=>a.onclick=()=>{const x=all[+a.dataset.i];openFile(x.f,x.l,x.c)})}
+async function preview(){const b=q("#csB_preview"),t=csCur();if(t&&/\.(html?|svg)$/i.test(t.path)){const r=await S("preview",{file:t.path});STU.preview=r.url}if(!STU.preview){b.innerHTML=`<div class="cspad sub">Open an HTML file and press Run to preview it here.</div>`;return}b.innerHTML=`<iframe sandbox="allow-scripts allow-same-origin allow-forms allow-modals" src="${STU.preview}"></iframe>`}
+q("#csIn").onkeydown=async e=>{const i=e.target;if(e.key=="ArrowUp"&&STU.bottom=="terminal"){i.value=STU.hist.pop()||i.value;return}if(e.key!="Enter")return;const v=i.value;i.value="";diffView=false;
+if(STU.run){await S("stdin",{text:v})}else if(STU.bottom=="terminal"){if(!v.trim())return;STU.hist.push(v);if(/^(cls|clear)$/i.test(v.trim())){STU.out="";return output()}const r=await S("term",{cwd:STU.tcwd||STU.root,cmd:v});if(r.cwd)STU.tcwd=r.cwd;prompt_();if(!r.id)STU.out+=`\n[folder: ${STU.tcwd}]\n`;output()}else return toast("No program is running");poll(true)};
+
+/* ---- run / debug ---- */
+const payload=()=>({file:csCur()?csCur().path:"",target:STU.target,config:STU.config,args:STU.args,external:STU.ext,bps:STU.bps});
+async function act(action){const t=csCur();if(!t&&STU.target=="file")return toast("Open a file first");await saveAll();if(action=="run"&&t&&/\.(html?|svg)$/i.test(t.path))return bottom("preview");STU.dmode=null;diffView=false;const r=await S("run",{...payload(),action});if(r.external)return toast("Opened in a console window");bottom("output");poll(true)}
+async function debug(){if(STU.dbg&&STU.dbg.on&&STU.dmode=="py")return step("continue");if(STU.run&&STU.dmode&&STU.dmode!="py")return step("continue");const t=csCur();if(!t)return toast("Open a file first");await saveAll();diffView=false;const py=/\.pyw?$/i.test(t.path),none=!Object.keys(STU.bps).length;const r=await S("debug",{...payload(),stop:py&&none});STU.dmode=r.mode;STU.dlog=[];bottom("output");dbgPanel();poll(true);if(r.init&&r.init.length)setTimeout(async()=>{for(const c of r.init){try{await S("stdin",{text:c})}catch{break}}},1200)}
+async function step(c){if(!STU.run)return;if(STU.dmode=="py"){if(!STU.dbg||!STU.dbg.state)return;await S("dbg",{cmd:c,bps:STU.bps})}else if(STU.dmode){const m=STU.dmode=="node"?{continue:"c",next:"n",step:"s",out:"o"}:{continue:"continue",next:"next",step:"step",out:"finish"};await S("stdin",{text:m[c]})}poll(true)}
+const stop=async()=>{await S("stop");poll(true)};
+function dbgPanel(){const p=q("#csDbg"),on=STU.run&&STU.dmode;p.style.display=on?"":"none";root.querySelector(".csmain").classList.toggle("dbg",!!on);if(!on)return;const s=STU.dbg&&STU.dbg.state,py=STU.dmode=="py",off=py&&!s?"disabled":"";
+const typed=p.querySelector("#dx")?p.querySelector("#dx").value:"";
+p.innerHTML=`<div class=cspad><div class=csacts><button data-s=continue ${off} title=F5>▶ Continue</button><button data-s=next ${off} title=F10>↷ Over</button><button data-s=step ${off} title=F11>↓ Into</button><button data-s=out ${off} title=Shift+F11>↑ Out</button><button data-s=stop title=Shift+F5>■ Stop</button></div>`+(py?(s?`<div class=sub>${E(s.why)}</div><b>Call stack</b>${s.stack.map((f,i)=>`<a data-fr=${i} class="${i==s.frame?"on":""}">${E(f[0])} <small>${E(csBase(f[1]))}:${f[2]}</small></a>`).join("")}<b>Variables</b><div class=csvars>${s.locals.map(v=>`<div class=mono><b>${E(v[0])}</b> <small>${E(v[1])}</small><br>${E(v[2])}</div>`).join("")||"<div class=sub>None yet</div>"}</div><b>Evaluate</b><input id=dx class=mono placeholder="expression, then Enter" style=width:100%><pre class=cslog>${E(STU.dlog.join("\n"))}</pre>`:`<div class=sub>Running... it will pause at your next breakpoint.</div>`):`<div class=sub>${STU.dmode=="node"?"Node debugger":"GDB"} is running in the Output panel. Use the buttons, or type debugger commands in the input box.</div>`)+`<b>Breakpoints</b>${Object.entries(STU.bps).flatMap(([f,l])=>l.map(n=>[f,n])).map((x,i)=>`<a data-bp=${i}>● ${E(csBase(x[0]))}:${x[1]}</a>`).join("")||"<div class=sub>Click next to a line number, or press F9.</div>"}</div>`;
+p.querySelectorAll("[data-s]").forEach(b=>b.onclick=()=>b.dataset.s=="stop"?stop():step(b.dataset.s));p.querySelectorAll("[data-fr]").forEach(a=>a.onclick=()=>S("dbg",{cmd:"frame",i:+a.dataset.fr}).then(()=>poll(true)));
+const bl=Object.entries(STU.bps).flatMap(([f,l])=>l.map(n=>[f,n]));p.querySelectorAll("[data-bp]").forEach(a=>a.onclick=()=>openFile(bl[+a.dataset.bp][0],bl[+a.dataset.bp][1]));
+const x=p.querySelector("#dx");if(x){x.value=typed;x.onkeydown=async e=>{if(e.key=="Enter"&&x.value.trim()){const v=x.value;x.value="";await S("dbg",{cmd:"eval",expr:v,i:s.frame});poll(true);setTimeout(()=>{const n=q("#dx");n&&n.focus()},500)}}}}
+let polling=false,again=false;
+async function poll(now){if(!alive)return;if(polling){again=again||now;return}polling=true;clearTimeout(timer);try{const r=await S("poll",{since:STU.next});if(!alive)return;
+if(r.id!=STU.id){STU.id=r.id;STU.next=0;STU.out="";STU.probs=[];const f=await S("poll",{since:0});Object.assign(r,f);diffView=false}
+if(r.out&&!diffView){STU.out+=r.out.slice(Math.max(0,r.out.length-(r.next-STU.next)));if(STU.out.length>300000)STU.out=STU.out.slice(-250000)}STU.next=r.next;
+const was=STU.run;STU.run=r.run;const d=r.dbg,newStop=d.seq!=STU.dseq,newEval=d.rseq!=STU.rseq;STU.dseq=d.seq;STU.rseq=d.rseq;STU.dbg=d;if(r.kind=="debug"&&d.on)STU.dmode="py";
+if(newEval&&d.reply){STU.dlog.push("> "+d.reply.expr+"\n"+d.reply.value);STU.dlog=STU.dlog.slice(-20)}
+output();if(was!=r.run||newStop||newEval){prompt_();status()}
+if(!r.run&&r.id&&STU.done!==r.id){STU.done=r.id;STU.probs=r.probs;problems();paint();if(r.code&&r.probs.length&&r.kind!="term")bottom("problems");await reload();if(STU.side=="files")tree(true);if(STU.side=="git")gitPanel();if(STU.pending&&r.code===0){const p=STU.pending;STU.pending=null;openPath(p)}else STU.pending=null;dbgPanel()}
+else if(newStop||newEval||was!=r.run){const st=curStop();if(st&&newStop)await openFile(st[0],st[1]).catch(()=>0);else paint();dbgPanel()}
+}catch{}finally{polling=false;if(alive){const n=again;again=false;timer=setTimeout(poll,n?60:STU.run?350:2000)}}}
+function status(){q("#csStat").textContent=(STU.run?"● Running   ":"Ready   ")+(STU.root||"No folder open");q(".csstat").classList.toggle("run",STU.run);q("#csStop").disabled=!STU.run;["#csRun","#csBuild","#csTest","#csClean"].forEach(i=>q(i).disabled=STU.run)}
+
+/* ---- wiring ---- */
+const guard=f=>(...a)=>Promise.resolve(f(...a)).catch(()=>0);
+q("#csOpen").onclick=guard(openDialog);q("#csNewP").onclick=guard(newProject);q("#csSaveB").onclick=guard(()=>save());q("#csRun").onclick=guard(()=>act("run"));q("#csBuild").onclick=guard(()=>act("build"));q("#csTest").onclick=guard(()=>act("test"));q("#csClean").onclick=guard(()=>act("clean"));q("#csDebug").onclick=guard(debug);q("#csStop").onclick=guard(stop);
+q("#csFull").onclick=()=>{STU.full=!STU.full;root.classList.toggle("full",STU.full);(STU.full?document.body:el).appendChild(root);med&&med.focus()};
+[["#csTarget","target"],["#csConf","config"],["#csArgs","args"]].forEach(([i,k])=>{q(i).value=STU[k];q(i).oninput=()=>STU[k]=q(i).value});q("#csExt").checked=STU.ext;q("#csExt").onchange=e=>STU.ext=e.target.checked;
+root.querySelectorAll("[data-ox]").forEach(b=>b.onclick=guard(async()=>{await saveAll();await S("openext",{k:b.dataset.ox})}));
+root.querySelectorAll("[data-side]").forEach(b=>b.onclick=guard(()=>side(b.dataset.side)));root.querySelectorAll("[data-bt]").forEach(b=>b.onclick=()=>bottom(b.dataset.bt));
+q("#csClear").onclick=()=>{STU.out="";STU.probs=[];STU.saveProbs={};output();problems();paint()};
+q("#csExplain").onclick=()=>STU.out.trim()?askV(STU.out.slice(-3500)):toast("Nothing to explain yet");
+const keys=e=>{if(document.querySelector(".csm")||$("xCmd").style.display=="flex")return;const k=e.key,c=e.ctrlKey||e.metaKey,s=e.shiftKey,l=k.toLowerCase();let f=null;
+if(k=="F5")f=c?()=>act("run"):s?stop:debug;else if(k=="F9")f=()=>toggleBp(curLine());else if(k=="F10")f=()=>step("next");else if(k=="F11")f=()=>step(s?"out":"step");
+else if(c&&l=="s")f=s?saveAll:()=>save();else if(c&&s&&l=="b")f=()=>act("build");else if(c&&s&&l=="f")f=()=>side("search");else if(c&&!s&&l=="p")f=quickOpen;
+if(f){e.preventDefault();e.stopPropagation();guard(f)()}};
+addEventListener("keydown",keys,true);
+(async()=>{STU.info=await S("init");if(!alive)return;q("#csAdm").textContent=STU.info.admin?"⚠ Code runs as Administrator":"";
+if(!STU.ready){STU.ready=true;if(STU.info.root){STU.root=STU.tcwd=STU.info.root}const ss=LS("cssession",null);if(ss){for(const p of ss.tabs.slice(0,12)){try{const r=await fetch("/api/studio",{method:"POST",headers:{"X-Token":T,"Content-Type":"application/json"},body:JSON.stringify({op:"read",path:p})}).then(r=>r.json());if(!r.error)STU.tabs.push({path:p,text:r.text,saved:r.text,mtime:r.mtime,eol:r.eol,enc:r.enc})}catch{}}STU.cur=Math.min(ss.cur,STU.tabs.length-1);if(STU.cur<0&&STU.tabs.length)STU.cur=0}}
+q("#csEngine").textContent="Loading editor...";mon=await csMonaco();if(!alive)return;const host=q("#csHost");
+if(mon){med=mon.editor.create(host,{model:null,theme:document.documentElement.className=="light-theme"?"vs":"vs-dark",automaticLayout:true,glyphMargin:true,fontSize:13,minimap:{enabled:true},scrollBeyondLastLine:false,fixedOverflowWidgets:true});med.onMouseDown(e=>{if(e.target.type==2||e.target.type==3)toggleBp(e.target.position.lineNumber)});med.onDidChangeCursorPosition(e=>pos(e.position.lineNumber,e.position.column));q("#csEngine").textContent="Monaco editor"}
+else{host.innerHTML=`<div id=csGut></div><textarea id=csTa spellcheck=false wrap=off></textarea>`;ta=q("#csTa");q("#csEngine").textContent="Basic editor (offline)";ta.oninput=()=>{changed(ta.value);paint()};ta.onscroll=()=>q("#csGut").scrollTop=ta.scrollTop;ta.onkeyup=ta.onclick=()=>{const a=ta.value.slice(0,ta.selectionStart).split("\n");pos(a.length,a[a.length-1].length+1)};
+ta.onkeydown=e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(e.key=="Tab"&&!e.shiftKey){e.preventDefault();document.execCommand("insertText",false,"    ")}else if(e.key=="Enter"){e.preventDefault();const line=ta.value.slice(0,ta.selectionStart).split("\n").pop();document.execCommand("insertText",false,"\n"+line.match(/^\s*/)[0]+(/[{:(\[]\s*$/.test(line)?"    ":""))}};q("#csGut").onclick=e=>{if(e.target.dataset.n)toggleBp(+e.target.dataset.n)}}
+STU.dseq=-1;status();show();await side(STU.side);bottom(STU.bottom);poll(true)})().catch(()=>0);
+if(STU.full)document.body.appendChild(root);status();bottom(STU.bottom);
+return()=>{keepView();alive=false;clearTimeout(timer);clearInterval(jobT);removeEventListener("keydown",keys,true);document.querySelectorAll(".csm").forEach(d=>d.remove());STU.tabs.forEach(t=>{t.sub&&t.sub.dispose();t.sub=null});if(med){med.setModel(null);med.dispose()}root.remove()}}
 const V={ov:{t:"Overview & Health",ic:"▦",d:"Live CPU, RAM, storage, battery"},
+cs:{t:"Code Studio",ic:"💻",d:"Built-in IDE: edit, run, build, debug, Git, packages, compilers",r:studioUI},
 dg:{t:"Device Diagnostics",ic:"🩺",d:"Heat, fans, GPU, disks, battery",r:diag},
 tm:{t:"Task Manager",ic:"📋",d:"See and end running processes",r:tm},
 tr:{t:"Terminal",ic:"⌨",d:"Built-in command prompt",r:term},
@@ -2680,12 +3600,12 @@ const icons=()=>{try{window.lucide&&lucide.createIcons()}catch{}},ico=(n,e,c="")
 const ACC={sky:"56,189,248",cyan:"34,211,238",amber:"251,191,36",emerald:"52,211,153",indigo:"129,140,248",violet:"167,139,250",fuchsia:"232,121,249",slate:"148,163,184"};
 const ACCENTS={sky:["Sky Blue","#38bdf8"],indigo:["Fluent Indigo","#818cf8"],emerald:["Emerald","#34d399"],rose:["Cyber Rose","#f472b6"],amber:["Solar Amber","#fb923c"],violet:["Electric Violet","#a78bfa"]};
 const THEMES=[["Mica Dark","moon","","☾"],["Midnight OLED","sparkles","midnight-theme","✦"],["Acrylic Slate","layers","slate-theme","▤"],["Fluent Light","sun","light-theme","☀"]];
-const CATS=[["system","System","sky","dg hs tm rm sm sv pw dk rp mt db ia bl wu sc ch sk ev"],["network","Network","cyan","pc dv mp nw cn wf wx bt ds dn fw nt ni up px"],["files","Files & Disk","amber","fl da rb ft us cf"],["security","Tools & Security","emerald","tl sx wa cb"],["dev","Developer","indigo","tr en lc pg dt"],["hw","Hardware & Games","violet","gp se ct vx gl io sr"],["ai","AI","fuchsia","ai om hd"],["setup","Setup","slate","ap su st"]].map(([id,t,a,k])=>({id,t,a,ks:k.split(" ")}));
-const IC={dg:["stethoscope","Live"],hs:["chart-line"],tm:["activity","Interactive"],rm:["sparkles"],sm:["toggle-right"],sv:["cog"],pw:["zap"],dk:["disc"],rp:["file-bar-chart-2"],mt:["wrench"],db:["sliders-horizontal"],pc:["radar","Live"],dv:["network"],mp:["map-pin"],nw:["eye"],cn:["arrow-up-down"],wf:["wifi"],wx:["radio"],bt:["bluetooth"],ds:["share-2"],dn:["server","Admin"],fw:["flame","Admin"],nt:["globe"],ni:["compass"],up:["timer"],fl:["folder-open"],da:["pie-chart"],rb:["trash-2"],ft:["file-search"],us:["usb"],tl:["shield-check"],wa:["scan-eye"],cb:["clipboard-list"],tr:["terminal"],en:["binary"],lc:["rocket"],pg:["puzzle",".py"],gp:["gamepad-2","Live"],se:["thermometer"],ai:["bot"],ap:["package-plus"],su:["settings-2"],st:["sliders"],ia:["app-window"],bl:["eraser"],wu:["cloud-download"],px:["route"],ct:["monitor-play"],vx:["volume-2"],sc:["clipboard-check"],ch:["history"],sk:["calendar-clock"],sx:["shield-alert"],cf:["copy-check"],ev:["variable"],dt:["braces"],gl:["library"],io:["keyboard"],sr:["thermometer-sun"],om:["brain"],hd:["hand"]};
+const CATS=[["system","System","sky","dg hs tm rm sm sv pw dk rp mt db ia bl wu sc ch sk ev"],["network","Network","cyan","pc dv mp nw cn wf wx bt ds dn fw nt ni up px"],["files","Files & Disk","amber","fl da rb ft us cf"],["security","Tools & Security","emerald","tl sx wa cb"],["dev","Developer","indigo","cs tr en lc pg dt"],["hw","Hardware & Games","violet","gp se ct vx gl io sr"],["ai","AI","fuchsia","ai om hd"],["setup","Setup","slate","ap su st"]].map(([id,t,a,k])=>({id,t,a,ks:k.split(" ")}));
+const IC={cs:["code-2","IDE"],dg:["stethoscope","Live"],hs:["chart-line"],tm:["activity","Interactive"],rm:["sparkles"],sm:["toggle-right"],sv:["cog"],pw:["zap"],dk:["disc"],rp:["file-bar-chart-2"],mt:["wrench"],db:["sliders-horizontal"],pc:["radar","Live"],dv:["network"],mp:["map-pin"],nw:["eye"],cn:["arrow-up-down"],wf:["wifi"],wx:["radio"],bt:["bluetooth"],ds:["share-2"],dn:["server","Admin"],fw:["flame","Admin"],nt:["globe"],ni:["compass"],up:["timer"],fl:["folder-open"],da:["pie-chart"],rb:["trash-2"],ft:["file-search"],us:["usb"],tl:["shield-check"],wa:["scan-eye"],cb:["clipboard-list"],tr:["terminal"],en:["binary"],lc:["rocket"],pg:["puzzle",".py"],gp:["gamepad-2","Live"],se:["thermometer"],ai:["bot"],ap:["package-plus"],su:["settings-2"],st:["sliders"],ia:["app-window"],bl:["eraser"],wu:["cloud-download"],px:["route"],ct:["monitor-play"],vx:["volume-2"],sc:["clipboard-check"],ch:["history"],sk:["calendar-clock"],sx:["shield-alert"],cf:["copy-check"],ev:["variable"],dt:["braces"],gl:["library"],io:["keyboard"],sr:["thermometer-sun"],om:["brain"],hd:["hand"]};
 const catOf=k=>CATS.find(c=>c.ks.includes(k)),NMOD=Object.keys(IC).length;
 const ibox=(k,s="")=>`<div class="ib ${s}" style="--cc:${ACC[catOf(k).a]}">${ico(IC[k][0],V[k].ic)}</div>`;
 let FAVS=(LS("fav",null)||["tm","tr","dn","gp","ai"]).filter(k=>IC[k]),REC=LS("rec",["tm","tr","st"]).filter(k=>IC[k]),catF="all",den=LS("den","comfortable"),vm=LS("vm","categorized"),Q="",curK="ov",cl=null,NAT=[],gameOn=false,planName="Balanced",c4m=null,lastN=null,LST=null;
-const OPEN=new Set();let OFFM=new Set();const active=k=>!OFFM.has(k),LITE_OFF="pc wx cb db sm sv fw bl wu px rm tr ap dn wa pg lc ds nw ia cf ev".split(" ");
+const OPEN=new Set();let OFFM=new Set();const active=k=>!OFFM.has(k),LITE_OFF="pc wx cb db sm sv fw bl wu px rm tr ap dn wa pg lc ds nw ia cf ev cs".split(" ");
 function toast(t,s=""){const d=document.createElement("div");d.className="toast";d.innerHTML=`<div class="ib sm">${ico("bell-ring","🔔")}</div><div style=min-width:0><b>${E(t)}</b>${s?`<div class=sub>${E(s)}</div>`:""}</div>`;$("xToasts").appendChild(d);icons();requestAnimationFrame(()=>d.classList.add("in"));setTimeout(()=>{d.classList.remove("in");setTimeout(()=>d.remove(),250)},Math.max(3200,(t+s).length*45))}
 window.alert=m=>toast(String(m).slice(0,400));
 function setTheme(i){i=(i+THEMES.length)%THEMES.length;SVL("theme",i);const t=THEMES[i];document.documentElement.className=t[2];$("xThemeL").textContent=t[0];$("xThemeI").innerHTML=ico(t[1],t[3]);icons()}
