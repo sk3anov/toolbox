@@ -1,5 +1,5 @@
 """Windows 11 Toolbox  -  pip install psutil  ->  python toolbox.py   (run as Administrator for packet capture)"""
-import os, re, sys, json, time, socket, struct, shutil, hashlib, base64, sqlite3, glob, math, secrets, ctypes, platform, ipaddress, threading, subprocess, webbrowser
+import os, re, sys, json, time, socket, struct, shutil, hashlib, base64, sqlite3, glob, math, difflib, zipfile, ntpath, secrets, ctypes, platform, ipaddress, threading, subprocess, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
@@ -130,135 +130,20 @@ def ram():
             o.append([i["pid"], i["name"], i["memory_info"].rss])
     return sorted(o, key=lambda x: -x[2])[:20]
 
-def dns_ms(server, name, t=2.0):
-    """Time one raw UDP DNS A-query. Returns milliseconds, or None if it failed."""
-    qid = os.urandom(2)
-    pkt = qid + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(bytes([len(p)]) + p for p in name.encode("idna").split(b".")) + b"\x00\x00\x01\x00\x01"
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.settimeout(t); t0 = time.time()
-        try: s.sendto(pkt, (server, 53)); d = s.recv(1024)
-        except Exception: return None
-    return (time.time() - t0) * 1000 if d[:2] == qid else None
-
-def parse_ports(x):
-    out = []
-    for part in re.split(r"[,\s]+", (x or "").strip()):
-        if not part: continue
-        m = re.match(r"^(\d{1,5})(?:-(\d{1,5}))?$", part)
-        if not m: raise Exception("Ports look like: 22,80,443 or 8000-8100")
-        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
-        if not (0 < a <= b <= 65535): raise Exception("Ports must be between 1 and 65535")
-        out += range(a, b + 1)
-    if len(out) > 1024: raise Exception("Please scan at most 1024 ports at a time")
-    return sorted(set(out))
-
-def http_check(u):
-    import http.client
-    if not re.match(r"^https?://", u, re.I): u = "https://" + u
-    lines, t_all = [], time.time()
-    for hop in range(6):
-        p = urlparse(u)
-        if p.scheme not in ("http", "https") or not p.hostname: raise Exception("Enter a web address like example.com or https://example.com")
-        C = http.client.HTTPSConnection if p.scheme == "https" else http.client.HTTPConnection
-        c = C(p.hostname, p.port, timeout=15); t0 = time.time()
-        try:
-            c.request("GET", (p.path or "/") + ("?" + p.query if p.query else ""), headers={"User-Agent": "toolbox", "Accept": "*/*"})
-            r = c.getresponse(); ms = (time.time() - t0) * 1000
-            cert = c.sock.getpeercert() if p.scheme == "https" and c.sock else None
-            body = r.read(200000)
-            lines.append(f"{hop + 1}. {u}\n   {r.status} {r.reason}   {ms:.0f} ms   {len(body)/1024:.1f} KB (first 200 KB max)")
-            hd = {k.lower(): v for k, v in r.getheaders()}
-            if r.status in (301, 302, 303, 307, 308) and hd.get("location"):
-                u = urllib_join(u, hd["location"]); continue
-            for k in ("server", "content-type", "content-encoding", "cache-control", "strict-transport-security", "x-powered-by", "via"):
-                if k in hd: lines.append(f"   {k}: {hd[k][:120]}")
-            if cert: lines.append(f"   certificate expires: {cert.get('notAfter')}")
-            break
-        finally: c.close()
-    else: lines.append("Stopped after 6 redirects.")
-    return "\n".join(lines) + f"\n\nTotal time: {time.time() - t_all:.2f} s"
-
-def urllib_join(base, loc):
-    from urllib.parse import urljoin
-    return urljoin(base, loc)
-
-def mtu_find(h):
-    def ok(n):
-        o = sh(["ping", "-n", "1", "-f", "-l", str(n), "-w", "1500", h], 10)
-        return "TTL=" in o and "fragment" not in o.lower()
-    if not ok(32): return "Host did not answer a basic ping, so the MTU cannot be tested."
-    lo, hi = 32, 1472
-    if ok(hi): lo = hi
-    else:
-        while lo < hi - 1:
-            mid = (lo + hi) // 2
-            lo, hi = (mid, hi) if ok(mid) else (lo, mid)
-    return f"Largest packet without fragmenting: {lo} bytes\nPath MTU: {lo + 28} bytes (typical Ethernet is 1500; PPPoE 1492; VPN tunnels are often lower)"
-
-def nettool(k, h, x="", s=""):
-    if k == "myinfo":
-        keep = r"adapter|Description|Physical|DHCP Enabled|IPv4|IPv6|Subnet|Default Gateway|DNS Servers|Lease"
-        return "\n".join(l.rstrip() for l in sh("ipconfig /all").splitlines() if re.search(keep, l, re.I) and "Media disconnected" not in l)
-    if k == "speedfull":
-        import urllib.request
-        rq = lambda u, d=None: urllib.request.urlopen(urllib.request.Request(u, data=d, headers={"User-Agent": "toolbox"}), timeout=40)
-        lat = []
-        for _ in range(5):
-            t = time.time(); rq("https://speed.cloudflare.com/__down?bytes=0").read(); lat.append((time.time() - t) * 1000)
-        t = time.time(); n = len(rq("https://speed.cloudflare.com/__down?bytes=25000000").read()); dn = n * 8 / 1e6 / (time.time() - t)
-        t = time.time(); rq("https://speed.cloudflare.com/__up", os.urandom(10_000_000)).read(); up = 80 / (time.time() - t)
-        return (f"Latency:   {min(lat):.0f} ms (best of 5, avg {sum(lat)/len(lat):.0f} ms)\nDownload:  {dn:.1f} Mbps\nUpload:    {up:.1f} Mbps\n\n"
-                "Tested against Cloudflare with one 25 MB download and one 10 MB upload, so very fast connections may read a little low.")
-    if k == "http": return http_check(h)
+def nettool(k, h):
     if k == "speed":
         import urllib.request
         t = time.time(); n = len(urllib.request.urlopen("https://speed.cloudflare.com/__down?bytes=25000000", timeout=30).read())
         return f"Downloaded {n/1e6:.0f} MB at {n*8/1e6/(time.time()-t):.1f} Mbps"
     if not re.match(r"^[\w.\-:]{1,253}$", h): raise Exception("Invalid host")
     if k == "ports":
-        ip = socket.gethostbyname(h)
-        if not ipaddress.ip_address(ip).is_private: raise Exception("Port scan is limited to devices on your own network")
-        todo = parse_ports(x) or [21, 22, 23, 25, 53, 80, 110, 135, 139, 443, 445, 3389, 5900, 8080]
-        def p(n):
+        if not ipaddress.ip_address(socket.gethostbyname(h)).is_private: raise Exception("Port scan is limited to devices on your own network")
+        def p(x):
             c = socket.socket(); c.settimeout(.5)
-            try: return n if c.connect_ex((ip, n)) == 0 else 0
+            try: return x if c.connect_ex((h, x)) == 0 else 0
             finally: c.close()
-        with ThreadPoolExecutor(64) as ex: o = [n for n in ex.map(p, todo) if n]
-        def nm(n):
-            try: return socket.getservbyport(n)
-            except Exception: return "unknown"
-        return f"Scanned {len(todo)} port(s) on {h} ({ip})\n\n" + ("\n".join(f"{n:>5}  open  {nm(n)}" for n in o) or "No open ports found.")
-    if k == "rdns":
-        try: return f"{h}  ->  {socket.gethostbyaddr(h)[0]}"
-        except Exception: return f"No reverse DNS (PTR) name found for {h}."
-    if k == "dnsrec":
-        t = (x or "A").upper()
-        if t not in ("A", "AAAA", "MX", "TXT", "NS", "CNAME", "SOA", "SRV", "CAA", "PTR", "ANY"): raise Exception("Unsupported record type")
-        if s and not re.match(r"^[\w.\-:]{1,253}$", s): raise Exception("Invalid DNS server")
-        return sh(["nslookup", f"-type={t}", h] + ([s] if s else []), 30)
-    if k == "dnsbench":
-        names = ["google.com", "youtube.com", "wikipedia.org", "amazon.com", "github.com"]
-        servers = [("Cloudflare", "1.1.1.1"), ("Google", "8.8.8.8"), ("Quad9", "9.9.9.9"), ("OpenDNS", "208.67.222.222")]
-        try:
-            gw = re.search(r"Default Gateway[ .]*:\s*(\d+\.\d+\.\d+\.\d+)", sh("ipconfig"))
-            if gw: servers.insert(0, ("Your router", gw.group(1)))
-        except Exception: pass
-        res = []
-        for nm_, ip in servers:
-            ts = [dns_ms(ip, n) for n in names]; ok = [t for t in ts if t is not None]
-            res.append((sum(ok) / len(ok) if ok else 1e9, nm_, ip, len(ok), len(names)))
-        res.sort()
-        out = ["DNS server response times (average of 5 lookups, lower is better):", ""]
-        for i, (avg, nm_, ip, n, tot) in enumerate(res):
-            out.append(f"{'*' if i == 0 and avg < 1e9 else ' '} {nm_:<12} {ip:<16} " + (f"{avg:6.1f} ms   ({n}/{tot} answered)" if avg < 1e9 else "no answer (blocked or unreachable)"))
-        return "\n".join(out) + "\n\nThe first row (*) is fastest right now. Results vary with time of day and caching."
-    if k == "mtu": return mtu_find(h)
-    if k == "latency":
-        n = 20; avg, loss, ts = ping(h, n)
-        if not ts: return f"No replies from {h}. It may be offline or blocking ping."
-        jit = sum(abs(a - b) for a, b in zip(ts, ts[1:])) / max(1, len(ts) - 1)
-        bars = "".join("▁▂▃▄▅▆▇█"[min(7, int((t - min(ts)) / max(1, max(ts) - min(ts)) * 7))] for t in ts)
-        return (f"Sent {n}, received {len(ts)}  (packet loss {loss:.0f}%)\nMin {min(ts)} ms   Avg {avg:.1f} ms   Max {max(ts)} ms   Jitter {jit:.1f} ms\n\n{bars}\n(each bar is one reply, taller is slower)")
+        with ThreadPoolExecutor(32) as ex: o = [x for x in ex.map(p, [21, 22, 23, 25, 53, 80, 110, 135, 139, 443, 445, 3389, 5900, 8080]) if x]
+        return "Open ports: " + (", ".join(map(str, o)) or "none of the common ports")
     return sh({"ping": ["ping", "-n", "4", h], "trace": ["tracert", "-d", "-h", "20", h], "dns": ["nslookup", h]}[k], 90)
 
 def rep(k):
@@ -570,6 +455,16 @@ TOOLS = {
   ("wsl", "WSL distros", r"wsl --list --verbose"),
   ("vms", "Hyper-V VMs", r"Get-VM | Format-Table -Auto"),
   ("dnsb", "DNS speed test", r"foreach($s in '1.1.1.1','8.8.8.8','9.9.9.9','208.67.222.222'){ $t=(1..3 | %{ (Measure-Command{ Resolve-DnsName example.com -Server $s -DnsOnly -ErrorAction SilentlyContinue }).TotalMilliseconds } | Measure-Object -Average).Average; '{0,-16} {1:N0} ms' -f $s,$t }", 60),
+  ("roots", "Trusted root certificates", r"foreach($s in 'CurrentUser','LocalMachine'){ '== '+$s; Get-ChildItem ('Cert:\'+$s+'\Root') | Sort NotBefore -Descending | %{ '{0}  {1}  {2}' -f $_.NotBefore.ToString('yyyy-MM-dd'),$_.Thumbprint.Substring(0,12),$_.Subject } }"),
+  ("creds", "Saved Windows credentials (names only)", r"cmdkey /list"),
+  ("bitlocker", "BitLocker status", r"Get-BitLockerVolume | Select MountPoint,VolumeStatus,ProtectionStatus,EncryptionPercentage | Format-Table -Auto"),
+  ("blkey", "BitLocker recovery key (admin, keep private)", r"Get-BitLockerVolume | %{ $m=$_.MountPoint; $_.KeyProtector | ?{ $_.KeyProtectorType -eq 'RecoveryPassword' } | %{ $m + '  ' + $_.KeyProtectorId + '  ' + $_.RecoveryPassword } }"),
+  ("backups", "Backup health", r"'Latest restore points:'; Get-ComputerRestorePoint -ErrorAction SilentlyContinue | Sort SequenceNumber -Descending | Select -First 3 | %{ [Management.ManagementDateTimeConverter]::ToDateTime($_.CreationTime).ToString('yyyy-MM-dd HH:mm') + '  ' + $_.Description }; 'Shadow copies: ' + @(Get-CimInstance Win32_ShadowCopy -ErrorAction SilentlyContinue).Count; 'Documents folder: ' + [Environment]::GetFolderPath('MyDocuments')"),
+  ("defthreats", "Defender threat history", r"Get-MpThreatDetection -ErrorAction SilentlyContinue | Sort InitialDetectionTime -Descending | Select -First 20 InitialDetectionTime,ThreatID,ProcessName | Format-Table -Auto; Get-MpThreat -ErrorAction SilentlyContinue | Select ThreatName,SeverityID,IsActive | Format-Table -Auto"),
+  ("defupdate", "Update Defender definitions", r"Update-MpSignature; 'Definitions updated.'", 180),
+  ("accounts", "Account audit", r"Get-LocalUser | Select Name,Enabled,PasswordNeverExpires,LastLogon | Format-Table -Auto; 'Administrators:'; Get-LocalGroupMember Administrators | Select Name,ObjectClass | Format-Table -Auto; net accounts"),
+  ("exposure", "Remote access exposure", r"'Remote Desktop: ' + $(if((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server').fDenyTSConnections -eq 0){'ON'}else{'off'}); foreach($s in 'WinRM','sshd','RemoteRegistry','TlntSvr','FTPSVC','SNMP','upnphost','SSDPSRV'){ $x=Get-Service $s -ErrorAction SilentlyContinue; if($x){ '{0,-16} {1}' -f $s,$x.Status } }; 'Shares:'; Get-SmbShare | Select Name,Path | Format-Table -Auto"),
+  ("psact", "PowerShell activity (script logging)", r"Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-PowerShell/Operational';Id=4104} -MaxEvents 25 -ErrorAction SilentlyContinue | %{ $t=(($_.Message -split [char]10 | Select -First 3) -join ' '); $_.TimeCreated.ToString('yyyy-MM-dd HH:mm') + '  ' + $t.Substring(0,[Math]::Min(180,$t.Length)) }"),
   ("perms", "Camera / mic / location access", r"foreach($c in 'webcam','microphone','location'){ '== '+$c; $b='HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\'+$c; foreach($p in @($b,($b+'\NonPackaged'))){ Get-ChildItem $p -ErrorAction SilentlyContinue | ?{ $_.PSChildName -ne 'NonPackaged' } | %{ $v=Get-ItemProperty $_.PSPath; $t=if($v.LastUsedTimeStop){[DateTime]::FromFileTime($v.LastUsedTimeStop).ToString('yyyy-MM-dd HH:mm')}else{'never'}; '{0,-8} {1,-17} {2}' -f $v.Value,$t,$_.PSChildName } } }"),
   ("exclusions", "Defender exclusions", r"Get-MpPreference | Select ExclusionPath,ExclusionExtension,ExclusionProcess | Format-List"),
   ("wifihist", "Wi-Fi connection history", r"Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-WLAN-AutoConfig/Operational';Id=8001} -MaxEvents 40 -ErrorAction SilentlyContinue | %{ $_.TimeCreated.ToString('yyyy-MM-dd HH:mm') + '  ' + ((($_.Message -split [char]10) | ?{ $_ -match 'SSID' }) -join ' ').Trim() }"),
@@ -577,10 +472,6 @@ TOOLS = {
   ("mtu", "MTU and adapters", r"netsh interface ipv4 show subinterfaces; ipconfig /all"),
  ],
  "Developer": [
-  ("vsinst", "Visual Studio installs", r"""$v=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'; if(Test-Path $v){ & $v -all -prerelease -products * -format value -property displayName; & $v -all -prerelease -products * -property installationPath } else { 'Visual Studio is not installed' }"""),
-  ("sdks", ".NET SDKs and runtimes", r"if(Get-Command dotnet -ErrorAction SilentlyContinue){ '== SDKs'; dotnet --list-sdks; '== Runtimes'; dotnet --list-runtimes } else { '.NET is not installed' }"),
-  ("devports", "Listening ports and their apps", r"Get-NetTCPConnection -State Listen | Sort-Object LocalPort -Unique | Select LocalAddress,LocalPort,@{n='Process';e={(Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName}} | Format-Table -Auto | Out-String -Width 120"),
-  ("npmg", "Global npm packages", r"if(Get-Command npm -ErrorAction SilentlyContinue){ npm ls -g --depth=0 } else { 'npm is not installed' }"),
   ("envchk", "Installed dev tools", r"foreach($c in 'python','git','node','npm','java','dotnet','docker','winget'){ if(Get-Command $c -ErrorAction SilentlyContinue){ '{0}: {1}' -f $c,((& $c --version 2>&1) | Select -First 1) } else { '{0}: not installed' -f $c } }"),
   ("pipout", "Outdated pip packages", r"python -m pip list --outdated", 120),
   ("adb", "Android devices (ADB)", r"adb devices -l"),
@@ -677,7 +568,7 @@ def settings(b=None):
         with open(SF, encoding="utf-8") as h: s = json.load(h)
     except Exception: s = {}
     if b:
-        s.update({k: b[k] for k in ("webhook", "accent", "gwmac", "font", "hc", "off") if k in b})
+        s.update({k: b[k] for k in ("webhook", "accent", "gwmac", "font", "hc", "off", "vtkey", "native") if k in b})
         with open(SF, "w", encoding="utf-8") as h: json.dump(s, h)
     return s
 def notify(msg):
@@ -1131,7 +1022,11 @@ HOSTS = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "d
 HEX = re.compile(r"^(#?)\s*(\S+)\s+([A-Za-z0-9_.\-]+)\s*(#.*)?$")
 def hosts_parse(lines):
     o = []
+    inblk = False
     for i, l in enumerate(lines):
+        if l.strip() == "# BEGIN toolbox-blocklist": inblk = True; continue
+        if l.strip() == "# END toolbox-blocklist": inblk = False; continue
+        if inblk: continue
         m = HEX.match(l.strip())
         if m:
             try: ipaddress.ip_address(m.group(2))
@@ -1185,14 +1080,14 @@ def mixer(b):
     finally: comtypes.CoUninitialize()
 
 # ---- v9: lite mode, self-check, change history, scheduler, security, finders, env, dev tools, games, stress ----
-TB_VERSION = "11.0"
-LITE_OFF = "pc wx cb db sm sv fw bl wu px rm tr ap dn wa pg lc ds nw ia cf ev cs".split()
+TB_VERSION = "9.0"
+LITE_OFF = "pc wx cb db sm sv fw bl wu px rm tr ap dn wa pg lc ds nw ia cf ev".split()
 LITE = os.environ.get("TOOLBOX_LITE") == "1" or "lite" in os.path.basename(sys.argv[0]).lower() or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "lite.flag"))
-def off_mods(): return set(LITE_OFF) if LITE else set(settings().get("off", []))
+def off_mods(): return (set(LITE_OFF) | {"~"}) if LITE else set(settings().get("off", []))
 RMAP = {"capstart": ["pc"], "cap": ["pc"], "capstop": ["pc"], "pkt": ["pc"], "pcap": ["pc"], "wprof": ["wx"], "wkey": ["wx"], "cb": ["cb"], "tweak": ["db"], "startset": ["sm"], "svcset": ["sv"],
         "fwadd": ["fw"], "fwdel": ["fw"], "bloatrm": ["bl"], "bloatre": ["bl"], "wuinst": ["wu"], "wupause": ["wu"], "wuun": ["wu"], "proxy": ["px"], "hosts": ["px"], "kill": ["tm", "rm"],
         "cmd": ["tr"], "install": ["ap"], "dnsset": ["dn"], "adtog": ["dn"], "fwatch": ["wa"], "fim": ["wa"], "ow": ["wa"], "plug": ["pg"], "launch": ["lc"], "vpnset": ["ds"],
-        "studio": ["cs"], "wol": ["nw"], "ndset": ["nw"], "appun": ["ia"], "finderdel": ["cf"], "cachedel": ["cf"], "envset": ["ev"]}
+        "wol": ["nw"], "ndset": ["nw"], "appun": ["ia"], "finderdel": ["cf"], "cachedel": ["cf"], "envset": ["ev"]}
 
 def selfcheck():
     ok, wn, bd = "ok", "warn", "fail"
@@ -1266,7 +1161,12 @@ def hist_auto(r, b, pre):
         elif r == "write": L = ("File saved", b["path"])
         elif r == "finderdel": L = ("Moved to Recycle Bin", f"{len(b['paths'])} item(s)")
         elif r == "cachedel": L = ("Caches cleaned", ", ".join(b["ids"]))
-        elif r == "secfix": L = ("Security fix applied", b["id"])
+        elif r == "quar" and b.get("op") in ("add", "restore", "delete"): L = ("Quarantine: " + b["op"], b.get("path") or b.get("id", ""))
+        elif r == "shred": L = ("File shredded", b["path"])
+        elif r == "blocklist" and b.get("op") in ("add", "remove"): L = ("Blocklist " + b["op"], b.get("url", ""))
+        elif r == "traceclean": L = ("Privacy traces cleaned", ", ".join(b["ids"]))
+        elif r == "upnp" and b.get("op") == "del": L = ("UPnP port closed", f"{b['proto']} {b['port']}")
+        elif r == "secfix" and b["id"] not in HREG: L = ("Security fix applied", b["id"])
         if L: hist_add(*L)
     except Exception: pass
 def proxy_restore(st):
@@ -1283,6 +1183,7 @@ def undo(i):
     elif k == "proxy": proxy_restore(u["state"])
     elif k == "wupause": wupause(u["weeks"])
     elif k == "envset": envset(u["scope"], u["name"], u["value"])
+    elif k == "regfix": regundo(u)
     else: raise Exception("Unknown undo type")
     rec[i]["done"] = True
     with open(HF, "w", encoding="utf-8") as h: h.write("".join(json.dumps(x) + "\n" for x in rec))
@@ -1368,6 +1269,8 @@ SECFIX = {"fw": "Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled 
           "rdp": 'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server" /v fDenyTSConnections /t REG_DWORD /d 1 /f',
           "uac": 'reg add "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" /v EnableLUA /t REG_DWORD /d 1 /f'}
 def secfix(i):
+    if i in HREG:
+        u = regfix(i); hist_add("Security fix: " + i, "registry", u); return "Applied. A restart may be needed for it to take effect."
     if i not in SECFIX: raise Exception("No automatic fix for this item")
     c = SECFIX[i]
     return job([MAINT["restore"], c if c.startswith("reg ") else f'powershell -NoProfile -Command "{c}"'])
@@ -1777,6 +1680,541 @@ def handcfg(b):
     hand_key()
     return {"file": HANDF, "mapping": settings().get("hand") or {}, "actions": {k: v[0] for k, v in HAND_ACTIONS.items()}}
 
+# ---- v11: security suite ----
+_WIN = {"w": None, "m": False, "native": True}
+class WinApi:
+    def minimize(self): _WIN["w"].minimize()
+    def maximize(self):
+        _WIN["m"] = not _WIN["m"]
+        _WIN["w"].maximize() if _WIN["m"] else _WIN["w"].restore()
+        return _WIN["m"]
+    def fullscreen(self): _WIN["w"].toggle_fullscreen(); return True
+    def pin(self, on): _WIN["w"].on_top = bool(on); return bool(on)
+    def close(self): _WIN["w"].destroy()
+
+SYSROOT = os.environ.get("SystemRoot", r"C:\Windows")
+SYS32 = ntpath.normpath(ntpath.join(SYSROOT, "System32")).lower()
+EXPECT = {"svchost.exe": (SYS32, "services.exe"), "lsass.exe": (SYS32, "wininit.exe"), "csrss.exe": (SYS32, None), "winlogon.exe": (SYS32, None), "services.exe": (SYS32, "wininit.exe"),
+          "smss.exe": (SYS32, None), "wininit.exe": (SYS32, None), "taskhostw.exe": (SYS32, "svchost.exe"), "spoolsv.exe": (SYS32, "services.exe"), "dwm.exe": (SYS32, None),
+          "explorer.exe": (ntpath.normpath(SYSROOT).lower(), None), "fontdrvhost.exe": (SYS32, None), "sihost.exe": (SYS32, "svchost.exe"), "runtimebroker.exe": (SYS32, "svchost.exe")}
+SINGLE = {"lsass.exe", "services.exe", "wininit.exe"}
+def fakeprocs():
+    out, cnt = [], {}
+    for p in psutil.process_iter(["pid", "name", "exe", "ppid"]):
+        i = p.info; n = (i["name"] or "").lower(); exe = (i["exe"] or "").lower()
+        if n in EXPECT:
+            d, par = EXPECT[n]; cnt[n] = cnt.get(n, 0) + 1
+            if exe and ntpath.dirname(ntpath.normpath(exe)) != d: out.append(f"RUNNING FROM THE WRONG FOLDER: {n} (pid {i['pid']}) at {i['exe']}")
+            if par:
+                try: pn = psutil.Process(i["ppid"]).name().lower()
+                except Exception: pn = ""
+                if pn and pn != par: out.append(f"UNEXPECTED PARENT: {n} (pid {i['pid']}) was started by {pn}, normally {par}")
+        elif n.endswith(".exe") and any(difflib.SequenceMatcher(None, n, k).ratio() >= 0.88 for k in EXPECT): out.append(f"LOOKALIKE NAME: {n} (pid {i['pid']}) at {i['exe']}")
+    out += [f"TOO MANY COPIES: {n} runs {c} times (should be 1)" for n, c in cnt.items() if n in SINGLE and c > 1]
+    return out or ["No fake system processes found."]
+
+WRITABLE = re.compile(r"\\(users|programdata|temp|appdata|downloads|public)\\", re.I)
+KNOWN = re.compile(r"\\(Google\\(Update|Chrome)|Microsoft\\(OneDrive|Teams|EdgeUpdate|Edge)|Mozilla|Dropbox|Zoom|Discord|Spotify|Steam|NVIDIA|Adobe|Logitech|Razer)", re.I)
+def hunt():
+    import winreg
+    out = []
+    w = ps("Get-WmiObject -Namespace root\\subscription -Class __EventFilter -ErrorAction SilentlyContinue | %{ 'filter ' + $_.Name }; Get-WmiObject -Namespace root\\subscription -Class CommandLineEventConsumer -ErrorAction SilentlyContinue | %{ 'command consumer ' + $_.Name + ' -> ' + $_.CommandLineTemplate }; Get-WmiObject -Namespace root\\subscription -Class ActiveScriptEventConsumer -ErrorAction SilentlyContinue | %{ 'script consumer ' + $_.Name }", 60).strip()
+    out += ["WMI subscription (a persistence trick): " + l for l in w.splitlines() if l.strip()]
+    try:
+        k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options")
+        for i in range(winreg.QueryInfoKey(k)[0]):
+            sub = winreg.EnumKey(k, i); d = rv(winreg.OpenKey(k, sub), "Debugger")
+            if d: out.append(f"IFEO debugger hijack: {sub} is replaced by {d}")
+    except OSError: pass
+    try:
+        k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows"); a = rv(k, "AppInit_DLLs")
+        if a and rv(k, "LoadAppInit_DLLs") == 1: out.append("AppInit_DLLs is injecting: " + str(a))
+        k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon")
+        shl, ui = str(rv(k, "Shell") or ""), str(rv(k, "Userinit") or "")
+        if shl.lower() != "explorer.exe": out.append("Winlogon Shell is not explorer.exe: " + shl)
+        if ui.lower().rstrip(",") != SYS32 + "\\userinit.exe": out.append("Winlogon Userinit is unusual: " + ui)
+    except OSError: pass
+    for s_ in psutil.win_service_iter():
+        try: bp = s_.binpath() or ""
+        except Exception: continue
+        if WRITABLE.search(bp) and not KNOWN.search(bp): out.append(f"Service runs from a user-writable folder: {s_.name()} -> {bp}")
+    for l in ps("Get-ScheduledTask | %{ $n=$_.TaskName; foreach($a in $_.Actions){ if($a.Execute){ $n + ' | ' + $a.Execute + ' ' + $a.Arguments } } }", 90).splitlines():
+        if (WRITABLE.search(l) and not KNOWN.search(l)) or re.search(r"powershell.*(-enc|-w(indowstyle)? hidden|bypass)|mshta|regsvr32.*http|certutil.*-urlcache|bitsadmin", l, re.I): out.append("Scheduled task: " + l.strip())
+    for x in startup():
+        if WRITABLE.search(x["c"]) and not KNOWN.search(x["c"]): out.append(f"Startup item in a user-writable folder: {x['n']} -> {x['c']}")
+    return out or ["Nothing suspicious found in the usual hiding places. (Known software vendors are skipped.)"]
+
+PW_ = {"on": False, "base": None, "new": []}
+def pw_loop():
+    while PW_["on"]:
+        try:
+            now = persist_snapshot()
+            if PW_["base"] is not None:
+                for k in ("services", "tasks", "startup"):
+                    for x in sorted(set(now[k]) - set(PW_["base"][k])):
+                        msg = f"New {'startup item' if k == 'startup' else k[:-1]}: {x}"; PW_["new"].append({"t": time.strftime("%H:%M"), "m": msg}); tell(msg)
+            PW_["base"] = now
+        except Exception: pass
+        for _ in range(120):
+            if not PW_["on"]: break
+            time.sleep(1)
+def pwset(b):
+    if b["op"] == "on" and not PW_["on"]: PW_.update(on=True, base=None); threading.Thread(target=pw_loop, daemon=True).start()
+    elif b["op"] == "off": PW_["on"] = False
+    elif b["op"] == "clear": PW_["new"] = []
+    return {"on": PW_["on"], "new": PW_["new"][-50:]}
+
+def entropy(data):
+    if not data: return 0.0
+    c = [0] * 256
+    for x in data: c[x] += 1
+    n = len(data); return -sum(v / n * math.log2(v / n) for v in c if v)
+def vt_lookup(sha, key):
+    import urllib.request, urllib.error
+    rq = urllib.request.Request("https://www.virustotal.com/api/v3/files/" + sha, headers={"x-apikey": key, "User-Agent": "toolbox"})
+    try:
+        j = json.loads(urllib.request.urlopen(rq, timeout=15).read())["data"]["attributes"]["last_analysis_stats"]
+        return f"{j.get('malicious', 0)} malicious, {j.get('suspicious', 0)} suspicious, {j.get('harmless', 0)} harmless, {j.get('undetected', 0)} undetected"
+    except urllib.error.HTTPError as e: return "not in the VirusTotal database yet" if e.code == 404 else f"lookup failed (HTTP {e.code})"
+    except Exception as e: return "lookup failed: " + str(e)
+def checkfile(path, vtkey=None):
+    path = path.strip().strip('"')
+    if not os.path.isfile(path): raise Exception("File not found")
+    h = hashes(path)
+    with open(path, "rb") as f: head = f.read(2 << 20)
+    q = path.replace("'", "''")
+    lines = [f"File: {path}", f"Size: {os.path.getsize(path):,} bytes", f"SHA-256: {h['sha256']}", f"MD5: {h['md5']}", f"Entropy (first 2 MB): {entropy(head):.2f}  (above about 7.2 often means packed or encrypted)",
+             "Signature: " + (ps("$s=Get-AuthenticodeSignature -LiteralPath '" + q + "'; $s.Status.ToString() + ' | ' + $s.SignerCertificate.Subject", 30).strip() or "unknown")]
+    mw = ps("Get-Content -LiteralPath '" + q + "' -Stream Zone.Identifier -ErrorAction SilentlyContinue", 15).strip()
+    lines.append("Downloaded from the internet (Mark of the Web): " + (("yes - " + mw.replace("\n", " ")[:160]) if "ZoneId" in mw else "no mark found"))
+    ext = os.path.splitext(path)[1].lower()
+    if head[:2] == b"MZ" and ext not in (".exe", ".dll", ".scr", ".sys", ".ocx", ".cpl", ".drv", ".efi"): lines.append(f"WARNING: this is a Windows program, but its extension is '{ext}' (a common disguise)")
+    if re.search(r"\.(pdf|docx?|xlsx?|jpe?g|png|txt|zip)\.(exe|scr|bat|cmd|js|vbs|ps1|lnk)$", path, re.I): lines.append("WARNING: double extension (looks like a document but runs as a program)")
+    lines.append("VirusTotal: " + (vt_lookup(h["sha256"], vtkey) if vtkey else "add a free API key in Settings to look this file up (only its hash is sent)"))
+    return "\n".join(lines)
+QD = os.path.join(os.path.expanduser("~"), ".toolbox_quarantine")
+def quar(b):
+    os.makedirs(QD, exist_ok=True); meta = os.path.join(QD, "index.json")
+    try:
+        with open(meta, encoding="utf-8") as h: idx = json.load(h)
+    except Exception: idx = []
+    op = b.get("op", "list")
+    if op == "add":
+        p = os.path.abspath(b["path"].strip().strip('"'))
+        if not os.path.isfile(p): raise Exception("File not found")
+        if p.lower().startswith(SYSROOT.lower()): raise Exception("Won't quarantine files inside the Windows folder")
+        dest = os.path.join(QD, secrets.token_hex(6) + ".quar"); shutil.move(p, dest)
+        idx.append({"id": os.path.basename(dest), "orig": p, "t": time.strftime("%Y-%m-%d %H:%M"), "sha": hashes(dest)["sha256"]})
+    elif op in ("restore", "delete"):
+        e = next((x for x in idx if x["id"] == b["id"]), None)
+        if not e: raise Exception("That item isn't in quarantine")
+        f = os.path.join(QD, e["id"])
+        if op == "restore": os.makedirs(os.path.dirname(e["orig"]), exist_ok=True); shutil.move(f, e["orig"])
+        else: os.remove(f)
+        idx.remove(e)
+    with open(meta, "w", encoding="utf-8") as h: json.dump(idx, h)
+    return idx
+def shred(path):
+    p = os.path.abspath(path.strip().strip('"'))
+    if not os.path.isfile(p) or p.lower().startswith(SYSROOT.lower()): raise Exception("Pick a file outside the Windows folder")
+    n = os.path.getsize(p)
+    with open(p, "r+b") as f:
+        for _ in range(3):
+            f.seek(0); left = n
+            while left > 0: c = min(left, 1 << 20); f.write(os.urandom(c)); left -= c
+            f.flush(); os.fsync(f.fileno())
+        f.truncate(0)
+    nn = os.path.join(os.path.dirname(p), secrets.token_hex(8)); os.rename(p, nn); os.remove(nn)
+    return "Overwritten 3 times and deleted. On an SSD, old copies can survive in wear-levelled cells; full-disk encryption is the real protection."
+def sandbox(path):
+    from xml.sax.saxutils import escape
+    p = os.path.abspath(path.strip().strip('"'))
+    if not os.path.exists(p): raise Exception("Path not found")
+    if not os.path.exists(os.path.join(SYSROOT, "System32", "WindowsSandbox.exe")): raise Exception("Windows Sandbox isn't installed. It needs Windows Pro or Enterprise: turn on the 'Windows Sandbox' feature.")
+    folder = p if os.path.isdir(p) else os.path.dirname(p)
+    f = os.path.join(os.environ.get("TEMP", "."), "toolbox.wsb")
+    with open(f, "w", encoding="utf-8") as h: h.write(f"<Configuration><Networking>Disable</Networking><MappedFolders><MappedFolder><HostFolder>{escape(folder)}</HostFolder><ReadOnly>true</ReadOnly></MappedFolder></MappedFolders></Configuration>")
+    os.startfile(f); return "Opening Windows Sandbox with networking off. The folder is read-only inside it."
+RISKY_EXT = {".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".scr", ".jar", ".lnk", ".iso", ".dll", ".hta", ".docm", ".xlsm"}
+def dlscan():
+    d = os.path.join(os.path.expanduser("~"), "Downloads")
+    files = [os.path.join(d, f) for f in os.listdir(d) if os.path.splitext(f)[1].lower() in RISKY_EXT][:60] if os.path.isdir(d) else []
+    if not files: return []
+    arr = ",".join("'" + f.replace("'", "''") + "'" for f in files)
+    try: return json.loads(ps(f"ConvertTo-Json -InputObject @(foreach($f in @({arr})){{ $s=Get-AuthenticodeSignature -LiteralPath $f; @{{p=$f;s=$s.Status.ToString();by=[string]$s.SignerCertificate.Subject;web=[bool](Get-Content -LiteralPath $f -Stream Zone.Identifier -ErrorAction SilentlyContinue)}} }})", 120))
+    except Exception: return []
+BROAD = {"<all_urls>", "webRequest", "webRequestBlocking", "cookies", "history", "tabs", "nativeMessaging", "debugger", "clipboardRead", "management", "proxy", "downloads", "browsingData", "*://*/*", "http://*/*", "https://*/*"}
+def extaudit():
+    out = []
+    for br, base in (("Chrome", LA + r"\Google\Chrome\User Data"), ("Edge", LA + r"\Microsoft\Edge\User Data")):
+        for m in glob.glob(base + r"\*\Extensions\*\*\manifest.json"):
+            try:
+                with open(m, encoding="utf-8-sig") as h: j = json.load(h)
+            except Exception: continue
+            perms = [x for x in (j.get("permissions") or []) + (j.get("host_permissions") or []) if isinstance(x, str)]; broad = sorted({x for x in perms if x in BROAD})
+            out.append({"b": br, "n": str(j.get("name", "?")), "v": str(j.get("version", "")), "id": m.split("\\Extensions\\")[1].split("\\")[0], "p": broad, "risk": len(broad)})
+    return sorted(out, key=lambda x: -x["risk"])
+CRIT = re.compile(r"chrome|edge|firefox|java|adobe|acrobat|reader|7-zip|winrar|vlc|zoom|teams|discord|python|node|git|openssl|putty|filezilla|office|libreoffice|notepad\+\+", re.I)
+def parse_winget(t):
+    hi = next((i for i, l in enumerate(t) if l.startswith("Name") and "Id" in l), None)
+    if hi is None: return {"rows": [], "raw": "\n".join(t[-4:])}
+    h = t[hi]; cols = [h.index(x) for x in ("Name", "Id", "Version", "Available") if x in h]; rows = []
+    if len(cols) == 4:
+        for l in t[hi + 2:]:
+            if not l.strip() or re.match(r"^\d+ upgrades? available", l.strip()): break
+            av = l[cols[3]:].split()
+            rows.append({"n": l[cols[0]:cols[1]].strip(), "id": l[cols[1]:cols[2]].strip(), "v": l[cols[2]:cols[3]].strip(), "a": av[0] if av else "", "crit": bool(CRIT.search(l[cols[0]:cols[2]]))})
+    return {"rows": sorted(rows, key=lambda r: not r["crit"]), "raw": ""}
+def outdated(): return parse_winget(sh("winget upgrade --accept-source-agreements", 120).splitlines())
+def recent_files():
+    out, home = [], os.path.expanduser("~")
+    for d in ("Downloads", "Desktop", "Documents"):
+        for r, ds, fs in os.walk(os.path.join(home, d)):
+            for f in fs:
+                p = os.path.join(r, f)
+                try: out.append((os.path.getmtime(p), p, os.path.getsize(p)))
+                except OSError: pass
+            if len(out) > 20000: break
+    return [{"m": m, "p": p, "s": z} for m, p, z in sorted(out, reverse=True)[:150]]
+
+SECEXTRA = r"""function RV($p,$n){(Get-ItemProperty -Path $p -ErrorAction SilentlyContinue).$n}
+A 'hvci' 'Memory integrity (core isolation)' ((RV 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled') -eq 1) ''
+A 'lsa' 'LSA protection (credential theft defence)' (@(1,2) -contains (RV 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'RunAsPPL')) ''
+$l=RV 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'LmCompatibilityLevel';A 'ntlm' 'Old NTLMv1 and LM logins refused' (($l -eq $null) -or ($l -ge 3)) ''
+A 'llmnr' 'LLMNR name spoofing disabled' ((RV 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' 'EnableMulticast') -eq 0) ''
+A 'psblock' 'PowerShell script logging on' ((RV 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' 'EnableScriptBlockLogging') -eq 1) ''
+A 'autorun' 'AutoRun off for all drives' ((RV 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoDriveTypeAutoRun') -eq 255) ''
+$sc=RV 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' 'SmartScreenEnabled';A 'smartscreen' 'SmartScreen app check on' ($sc -ne 'Off') ''
+try{$p=Get-MpPreference -ErrorAction Stop;A 'cfa' 'Controlled Folder Access (ransomware shield)' ($p.EnableControlledFolderAccess -eq 1) '';A 'pua' 'Blocks potentially unwanted apps' ($p.PUAProtection -eq 1) '';A 'cloud' 'Cloud-delivered protection' ($p.MAPSReporting -gt 0) '';A 'asr' 'Attack Surface Reduction rules' (@($p.AttackSurfaceReductionRules_Ids).Count -ge 5) ''}catch{}
+try{A 'tamper' 'Defender tamper protection' ([bool](Get-MpComputerStatus -ErrorAction Stop).IsTamperProtected) ''}catch{}
+try{A 'smbsign' 'SMB signing required' ([bool](Get-SmbServerConfiguration).RequireSecuritySignature) ''}catch{}
+try{$n=@(Get-LocalGroupMember -Group Administrators -ErrorAction Stop).Count;A 'admins' 'Few administrator accounts' ($n -le 2) ("$n account(s)")}catch{}
+$ub=RV 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'ConsentPromptBehaviorAdmin';A 'uacl' 'UAC asks before admin actions' (@(2,5) -contains $ub) ''"""
+SECPS = SECPS.replace("ConvertTo-Json -InputObject @($o)", SECEXTRA + "\nConvertTo-Json -InputObject @($o)")
+ASR = "BE9BA2D9-53EA-4CDC-84E5-9B1EEEE46550,D4F940AB-401B-4EFC-AADC-AD5F3C50688A,9E6C4E1F-7D60-472F-BA1A-A39EF669E4B2,3B576869-A4EC-4529-8536-B80A7769E899,D3E037E1-3EB8-44C8-A917-57927947596D,5BEB7EFE-FD9A-4556-801D-275E5FFC04CC"
+SECFIX.update({"cfa": "Set-MpPreference -EnableControlledFolderAccess Enabled", "pua": "Set-MpPreference -PUAProtection Enabled", "cloud": "Set-MpPreference -MAPSReporting Advanced",
+               "smbsign": "Set-SmbServerConfiguration -RequireSecuritySignature $true -Force", "asr": f"Add-MpPreference -AttackSurfaceReductionRules_Ids {ASR} -AttackSurfaceReductionRules_Actions " + ",".join(["Enabled"] * 6)})
+HREG = {"hvci": ("HKLM", r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", 1), "lsa": ("HKLM", r"SYSTEM\CurrentControlSet\Control\Lsa", "RunAsPPL", 1),
+        "ntlm": ("HKLM", r"SYSTEM\CurrentControlSet\Control\Lsa", "LmCompatibilityLevel", 5), "llmnr": ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient", "EnableMulticast", 0),
+        "psblock": ("HKLM", r"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging", "EnableScriptBlockLogging", 1), "autorun": ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoDriveTypeAutoRun", 255),
+        "rdp": ("HKLM", r"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", 1), "uac": ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA", 1)}
+HWARN = {"hvci": "Needs compatible hardware; some old drivers stop working. Restart required.", "lsa": "Can stop old security software or drivers from loading. Restart required.", "cfa": "May block some apps from saving to Documents or Pictures until you allow them.",
+         "asr": "May block some Office macros or scripts you rely on.", "ntlm": "Old devices (NAS, printers) that only speak NTLMv1 will stop connecting.", "uac": "Restart required.", "llmnr": "Rarely used, but old local-name lookups can change.", "rdp": "Turns off Remote Desktop to this PC."}
+def regfix(i):
+    import winreg
+    _h, path, name, val = HREG[i]
+    k = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE)
+    try: old = winreg.QueryValueEx(k, name)[0]
+    except OSError: old = None
+    winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, val); return {"k": "regfix", "id": i, "old": old}
+def regundo(u):
+    import winreg
+    _h, path, name, _v = HREG[u["id"]]
+    k = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE)
+    if u["old"] is None:
+        try: winreg.DeleteValue(k, name)
+        except OSError: pass
+    else: winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, u["old"])
+def seccheck():
+    try: j = json.loads(ps(SECPS, 150))
+    except Exception: raise Exception("The security check failed. Try again as Administrator.")
+    for x in j: x["fix"] = x["id"] in SECFIX or x["id"] in HREG; x["warn"] = HWARN.get(x["id"], "")
+    return j
+
+def fwaudit():
+    t = ps("Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow -ErrorAction SilentlyContinue | Select -First 250 | %{ $p=$_ | Get-NetFirewallPortFilter; $a=$_ | Get-NetFirewallApplicationFilter; $r=$_ | Get-NetFirewallAddressFilter; $f=if(($p.LocalPort -eq 'Any') -and ($p.Protocol -eq 'Any') -and ($r.RemoteAddress -eq 'Any')){'WIDE OPEN  '}else{''}; $f + $_.DisplayName + ' | ' + $p.Protocol + ' ' + $p.LocalPort + ' | from ' + $r.RemoteAddress + ' | ' + $a.Program }", 240)
+    return sorted((l for l in t.splitlines() if l.strip()), key=lambda l: not l.startswith("WIDE OPEN")) or ["No inbound allow rules found (or Administrator is needed)."]
+def fwlog(op):
+    f = os.path.join(SYSROOT, "System32", "LogFiles", "Firewall", "pfirewall.log")
+    if op == "enable": return ps("Set-NetFirewallProfile -Profile Domain,Public,Private -LogBlocked True -LogAllowed False -LogMaxSizeKilobytes 4096; 'Logging of blocked connections is on.'").strip()
+    if not os.path.exists(f): return "No firewall log yet. Press 'Turn on logging', use the PC for a while, then check again."
+    with open(f, encoding="utf-8", errors="replace") as h: ls = h.read().splitlines()
+    return "\n".join([l for l in ls if " DROP " in l][-150:]) or "No blocked connections logged yet."
+def eviltwin():
+    nets, saved, by, out = wifi()["nets"], {}, {}, []
+    for n in wprof(): saved[n] = (re.findall(r"Authentication\s*:\s*(.*)", sh(["netsh", "wlan", "show", "profile", "name=" + n])) or [""])[0].strip()
+    for ssid, auth, bssid, sig, ch in nets: by.setdefault(ssid, []).append((auth, bssid, sig))
+    for ssid, L in by.items():
+        if len({a for a, _b, _s in L}) > 1: out.append(f"SUSPICIOUS: '{ssid}' is broadcast with different security settings: {', '.join(sorted({a for a, _b, _s in L}))}")
+        if saved.get(ssid) and any(a != saved[ssid] for a, _b, _s in L): out.append(f"CHECK: '{ssid}' is saved as {saved[ssid]} but is now offered as {L[0][0]} (a downgrade can mean an imposter)")
+        if len(L) > 1 and ssid in saved: out.append(f"NOTE: '{ssid}' (a network you use) has {len(L)} access points: " + ", ".join(f"{b_} ({s_}%)" for _a, b_, s_ in L) + ". Normal for mesh or repeaters; unexpected otherwise.")
+    return out or ["No evil-twin signs among the visible networks."]
+def _igd_service(xml_bytes, loc):
+    import xml.etree.ElementTree as ET, urllib.parse
+    ns = "{urn:schemas-upnp-org:device-1-0}"
+    for svc in ET.fromstring(xml_bytes).iter(ns + "service"):
+        st = svc.findtext(ns + "serviceType", "")
+        if "WANIPConnection" in st or "WANPPPConnection" in st: return urllib.parse.urljoin(loc, svc.findtext(ns + "controlURL", "")), st
+    raise Exception("The router doesn't offer a port mapping service")
+def upnp_find():
+    import urllib.request
+    loc = None
+    for d, _a in _mc(b'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n', ("239.255.255.250", 1900)):
+        m = re.search(r"LOCATION:\s*(\S+)", d.decode(errors="replace"), re.I)
+        if m: loc = m.group(1); break
+    if not loc: raise Exception("No UPnP router answered. UPnP may be off, which is the safest setting.")
+    return _igd_service(urllib.request.urlopen(loc, timeout=6).read(), loc)
+def upnp_soap(url, st, action, args):
+    import urllib.request
+    body = f'<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{st}">' + "".join(f"<{k}>{v}</{k}>" for k, v in args.items()) + f"</u:{action}></s:Body></s:Envelope>"
+    return urllib.request.urlopen(urllib.request.Request(url, body.encode(), {"Content-Type": 'text/xml; charset="utf-8"', "SOAPAction": f'"{st}#{action}"'}), timeout=6).read().decode(errors="replace")
+def upnp(b):
+    url, st = upnp_find()
+    if b.get("op") == "del":
+        port, proto = int(b["port"]), b["proto"]
+        if proto not in ("TCP", "UDP") or not 0 < port < 65536: raise Exception("Bad port")
+        upnp_soap(url, st, "DeletePortMapping", {"NewRemoteHost": "", "NewExternalPort": port, "NewProtocol": proto})
+    out = []
+    for i in range(64):
+        try: t = upnp_soap(url, st, "GetGenericPortMappingEntry", {"NewPortMappingIndex": i})
+        except Exception: break
+        g = lambda k: (re.findall(rf"<{k}>(.*?)</{k}>", t) or [""])[0]
+        out.append({"port": g("NewExternalPort"), "proto": g("NewProtocol"), "ip": g("NewInternalClient"), "iport": g("NewInternalPort"), "desc": g("NewPortMappingDescription")})
+    return out
+def dnsleak():
+    import urllib.request
+    ips = re.findall(r"Address(?:es)?:\s*([0-9a-fA-F.:]+)", sh("nslookup whoami.akamai.net", 20))
+    if not ips: raise Exception("Couldn't test DNS (no answer)")
+    last = ips[-1]
+    try: j = json.loads(urllib.request.urlopen(urllib.request.Request("https://ipinfo.io/" + last + "/json", headers={"User-Agent": "toolbox"}), timeout=8).read()); who = f"{j.get('org', '')}, {j.get('country', '')}"
+    except Exception: who = "unknown owner"
+    return f"Your DNS questions leave through {last} ({who}).\nIf you use a VPN, this should belong to the VPN or a DNS provider you chose. If it is your internet provider, DNS is leaking around the VPN."
+BL_BEGIN, BL_END = "# BEGIN toolbox-blocklist", "# END toolbox-blocklist"
+def _hosts_save(ls):
+    bak = HOSTS + ".toolbox.bak"
+    if not os.path.exists(bak): shutil.copyfile(HOSTS, bak)
+    with open(HOSTS, "w", encoding="utf-8", newline="") as h: h.write("\r\n".join(ls) + "\r\n")
+    sh("ipconfig /flushdns")
+def _strip_bl(ls):
+    out, skip = [], False
+    for l in ls:
+        if l.strip() == BL_BEGIN: skip = True; continue
+        if l.strip() == BL_END: skip = False; continue
+        if not skip: out.append(l)
+    return out
+def blocklist(b):
+    import urllib.request
+    with open(HOSTS, encoding="utf-8", errors="replace") as h: lines = h.read().splitlines()
+    op, has = b.get("op", "status"), BL_BEGIN in [l.strip() for l in lines]
+    if op == "add":
+        u = b.get("url", "").strip()
+        if not re.match(r"^https://\S{5,300}$", u): raise Exception("Enter an https:// address of a hosts-format blocklist")
+        raw = urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "toolbox"}), timeout=30).read(12_000_000).decode(errors="replace"); doms = set()
+        for l in raw.splitlines():
+            m = re.match(r"^(?:0\.0\.0\.0|127\.0\.0\.1)\s+([a-z0-9_.\-]+)\s*(?:#.*)?$", l.strip(), re.I)
+            if m and m.group(1).lower() not in ("localhost", "localhost.localdomain", "local", "broadcasthost", "ip6-localhost", "ip6-loopback", "0.0.0.0"): doms.add(m.group(1).lower())
+        doms = sorted(doms)[:int(b.get("max", 30000))]
+        if not doms: raise Exception("That list had no usable entries")
+        _hosts_save(_strip_bl(lines) + [BL_BEGIN] + ["0.0.0.0 " + d for d in doms] + [BL_END]); return {"on": True, "n": len(doms)}
+    if op == "remove": _hosts_save(_strip_bl(lines)); return {"on": False, "n": 0}
+    return {"on": has, "n": (len(lines) - len(_strip_bl(lines)) - 2) if has else 0}
+def lanrisk():
+    risky = {21: "FTP (passwords sent in the clear)", 23: "Telnet (no encryption)", 445: "SMB file sharing", 3389: "Remote Desktop", 5900: "VNC remote screen", 80: "unencrypted web admin page", 554: "camera video stream (RTSP)"}
+    def probe(d):
+        res = []
+        for p, why in risky.items():
+            with socket.socket() as c:
+                c.settimeout(.4)
+                if c.connect_ex((d[0], p)) == 0: res.append(f"{p}: {why}")
+        return {"ip": d[0], "name": d[2] or d[3] or d[1], "open": res}
+    with ThreadPoolExecutor(16) as ex: return [r for r in ex.map(probe, scan()) if r["open"]]
+PLAIN = {21: "FTP", 23: "Telnet", 25: "SMTP", 80: "HTTP", 110: "POP3", 143: "IMAP", 389: "LDAP", 5900: "VNC"}
+def plaintext():
+    c = {}
+    for _n, _t, src, dst, proto, _ln, info in CAP["pk"]:
+        m = re.match(r"(\d+) -> (\d+)", info or "")
+        if m and proto in ("TCP", "HTTP"):
+            sp_, dp_ = int(m.group(1)), int(m.group(2))
+            for pt, host in ((sp_, src), (dp_, dst)):
+                if pt in PLAIN: c[(PLAIN[pt], host)] = c.get((PLAIN[pt], host), 0) + 1
+    return [{"proto": k[0], "host": k[1], "n": v} for k, v in sorted(c.items(), key=lambda x: -x[1])]
+CAN = {"socks": {}, "log": []}
+def _can_loop(p, s):
+    while p in CAN["socks"]:
+        try: c, a = s.accept()
+        except OSError: break
+        c.close(); msg = f"Canary port {p} was contacted by {a[0]}"; CAN["log"].append(f"{time.strftime('%H:%M:%S')}  {msg}"); tell(msg)
+def canary(b):
+    op = b.get("op", "list")
+    if op == "start":
+        for p in b["ports"]:
+            p = int(p)
+            if not 1024 < p < 65536 or p in CAN["socks"] or p in (PORT, 11434): continue
+            s_ = socket.socket(); s_.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try: s_.bind(("0.0.0.0", p)); s_.listen(5)
+            except OSError: s_.close(); continue
+            CAN["socks"][p] = s_; threading.Thread(target=_can_loop, args=(p, s_), daemon=True).start()
+    elif op == "stop":
+        for s_ in list(CAN["socks"].values()): s_.close()
+        CAN["socks"].clear()
+    return {"ports": sorted(CAN["socks"]), "log": CAN["log"][-100:]}
+
+def privacy_state():
+    import winreg
+    def g(hv, path, name):
+        try: return winreg.QueryValueEx(winreg.OpenKey(_hive(hv), path), name)[0]
+        except OSError: return None
+    t = g(0, r"SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry")
+    loc = g(0, r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location", "Value")
+    return [{"id": "telemetry", "n": "Diagnostic data (telemetry) limited", "ok": t == 0, "d": f"level {t}" if t is not None else "default"},
+            {"id": "adid", "n": "Advertising ID off", "ok": g(1, r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo", "Enabled") == 0, "d": ""},
+            {"id": "activity", "n": "Activity history off", "ok": g(0, r"SOFTWARE\Policies\Microsoft\Windows\System", "PublishUserActivities") == 0, "d": ""},
+            {"id": "suggest", "n": "Suggested content and ads in Start off", "ok": g(1, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", "SubscribedContent-338388Enabled") == 0, "d": ""},
+            {"id": "bing", "n": "Web results in Start search off", "ok": g(1, r"Software\Policies\Microsoft\Windows\Explorer", "DisableSearchBoxSuggestions") == 1, "d": ""},
+            {"id": "copilot", "n": "Copilot off", "ok": g(1, r"Software\Policies\Microsoft\Windows\WindowsCopilot", "TurnOffWindowsCopilot") == 1, "d": ""},
+            {"id": "", "n": "Location access", "ok": loc == "Deny", "d": str(loc or "not set")}]
+APPD = os.environ.get("APPDATA", r"C:\nonexistent")
+TRACES = {"recent": ("Recent files list", [APPD + r"\Microsoft\Windows\Recent\*.lnk"]), "jump": ("Jump lists", [APPD + r"\Microsoft\Windows\Recent\AutomaticDestinations\*", APPD + r"\Microsoft\Windows\Recent\CustomDestinations\*"]),
+          "edgeck": ("Edge cookies (close Edge first)", [LA + r"\Microsoft\Edge\User Data\*\Network\Cookies", LA + r"\Microsoft\Edge\User Data\*\Cookies"]),
+          "chromeck": ("Chrome cookies (close Chrome first)", [LA + r"\Google\Chrome\User Data\*\Network\Cookies", LA + r"\Google\Chrome\User Data\*\Cookies"])}
+SPECIAL = {"runmru": "Run dialog history", "typedpaths": "Typed Explorer paths", "dns": "DNS cache", "clip": "Clipboard"}
+def trace_scan():
+    out = [{"id": k, "n": v[0], "s": sum(os.path.getsize(p) for pat in v[1] for p in glob.glob(pat) if os.path.isfile(p))} for k, v in TRACES.items()]
+    return out + [{"id": k, "n": v, "s": -1} for k, v in SPECIAL.items()]
+def _delvals(hv, path):
+    import winreg
+    k = winreg.OpenKey(_hive(hv), path, 0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE)
+    for n in [winreg.EnumValue(k, i)[0] for i in range(winreg.QueryInfoKey(k)[1])]:
+        try: winreg.DeleteValue(k, n)
+        except OSError: pass
+def trace_clean(ids):
+    out = []
+    for k in ids:
+        if k in TRACES:
+            n = 0
+            for pat in TRACES[k][1]:
+                for p in glob.glob(pat):
+                    try: os.remove(p); n += 1
+                    except OSError: pass
+            out.append(f"{TRACES[k][0]}: removed {n} file(s)")
+        elif k == "runmru": _delvals(1, r"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU"); out.append("Run history cleared")
+        elif k == "typedpaths": _delvals(1, r"Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths"); out.append("Typed paths cleared")
+        elif k == "dns": sh("ipconfig /flushdns"); out.append("DNS cache flushed")
+        elif k == "clip": ps("Set-Clipboard -Value ' '"); out.append("Clipboard cleared")
+    return "\n".join(out) or "Nothing selected"
+CM = {"on": False, "use": {}, "log": [], "usb": None}
+def _consent_users(kind):
+    import winreg
+    out, base = {}, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\" + kind
+    for sub in ("", "\\NonPackaged"):
+        try: k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, base + sub)
+        except OSError: continue
+        for i in range(winreg.QueryInfoKey(k)[0]):
+            nm = winreg.EnumKey(k, i)
+            if nm == "NonPackaged": continue
+            try: sk = winreg.OpenKey(k, nm)
+            except OSError: continue
+            if (rv(sk, "LastUsedTimeStart") or 0) > (rv(sk, "LastUsedTimeStop") or 0): out[nm.replace("#", "\\")] = True
+    return out
+def _cm_say(msg): CM["log"].append(f"{time.strftime('%H:%M:%S')}  {msg}"); tell(msg)
+def cm_loop():
+    while CM["on"]:
+        try:
+            now = {(kind, app): True for kind in ("webcam", "microphone") for app in _consent_users(kind)}
+            for k in now:
+                if k not in CM["use"]: _cm_say(f"{'Camera' if k[0] == 'webcam' else 'Microphone'} is now in use by {k[1].split(chr(92))[-1]}")
+            CM["use"] = now
+            usb = {p.mountpoint for p in psutil.disk_partitions() if "removable" in p.opts}
+            if CM["usb"] is not None:
+                for u in usb - CM["usb"]: _cm_say(f"USB drive connected: {u}")
+            CM["usb"] = usb
+        except Exception: pass
+        time.sleep(3)
+def cmset(b):
+    if b["op"] == "on" and not CM["on"]: CM.update(on=True, use={}, usb=None); threading.Thread(target=cm_loop, daemon=True).start()
+    elif b["op"] == "off": CM["on"] = False
+    elif b["op"] == "clear": CM["log"] = []
+    return {"on": CM["on"], "now": [f"{'Camera' if k[0] == 'webcam' else 'Microphone'}: {k[1].split(chr(92))[-1]}" for k in CM["use"]], "log": CM["log"][-50:]}
+def scrub(path):
+    p = os.path.abspath(path.strip().strip('"')); ext = os.path.splitext(p)[1].lower()
+    if not os.path.isfile(p): raise Exception("File not found")
+    out = os.path.splitext(p)[0] + "_clean" + ext
+    if ext in (".jpg", ".jpeg"):
+        with open(p, "rb") as f: d = f.read()
+        if d[:2] != b"\xff\xd8": raise Exception("Not a valid JPEG")
+        o, i, n_ = b"\xff\xd8", 2, 0
+        while i < len(d):
+            if d[i] != 0xFF: o += d[i:]; break
+            m = d[i + 1]
+            if m in (0xDA, 0xD9): o += d[i:]; break
+            ln = int.from_bytes(d[i + 2:i + 4], "big"); seg = d[i:i + 2 + ln]
+            if m in (0xE1, 0xED, 0xFE): n_ += 1
+            else: o += seg
+            i += 2 + ln
+        with open(out, "wb") as f: f.write(o)
+        return f"Saved {out}. Removed {n_} metadata block(s): location, camera, software and comments. (Photo rotation info is removed too, so some viewers may show it sideways.)"
+    if ext in (".docx", ".xlsx", ".pptx"):
+        with zipfile.ZipFile(p) as zi, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zo:
+            for it in zi.infolist():
+                data = zi.read(it.filename)
+                if it.filename in ("docProps/core.xml", "docProps/app.xml"):
+                    t = data.decode("utf-8", "replace")
+                    for tag in ("dc:creator", "cp:lastModifiedBy", "Company", "Manager", "dc:title", "dc:subject", "cp:keywords", "dc:description"): t = re.sub(rf"(<{tag}[^>]*>).*?(</{tag}>)", r"\1\2", t, flags=re.S)
+                    data = t.encode("utf-8")
+                zo.writestr(it, data)
+        return f"Saved {out}. Author, company, title and keywords were emptied."
+    raise Exception("This supports JPG photos and Word, Excel and PowerPoint files")
+def destinations():
+    try:
+        with open(OWF, encoding="utf-8") as h: known = json.load(h)
+    except Exception: return []
+    g = {}
+    for k in known:
+        n, _s, ip = k.partition("|"); g.setdefault(n, []).append(ip)
+    return sorted(({"app": n, "ips": sorted(v)} for n, v in g.items()), key=lambda x: -len(x["ips"]))
+VF = os.path.join(os.path.expanduser("~"), ".toolbox_vault.json")
+def vault(b):
+    if b.get("op") == "set":
+        if len(json.dumps(b["blob"])) > 5_000_000: raise Exception("Vault too large")
+        with open(VF, "w", encoding="utf-8") as h: json.dump(b["blob"], h)
+        return {"ok": True}
+    try:
+        with open(VF, encoding="utf-8") as h: return {"blob": json.load(h)}
+    except Exception: return {"blob": None}
+
+SEV = {4625: "Failed sign-in", 4720: "New user account created", 4722: "User account enabled", 4724: "Password reset attempt", 4732: "Member added to a security group", 4698: "Scheduled task created", 7045: "New service installed", 1102: "Security log cleared", 4719: "Audit policy changed"}
+XEPS = r"""$s=(Get-Date).AddMinutes(-%MIN%);$o=@();try{$o+=Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625,4720,4722,4724,4732,4698,1102,4719;StartTime=$s} -MaxEvents 80 -ErrorAction Stop}catch{};try{$o+=Get-WinEvent -FilterHashtable @{LogName='System';Id=7045;StartTime=$s} -MaxEvents 20 -ErrorAction Stop}catch{};try{$o+=Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational';Id=1116,1117;StartTime=$s} -MaxEvents 20 -ErrorAction Stop}catch{};ConvertTo-Json -InputObject @($o | Sort TimeCreated -Descending | %{ @{t=$_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss');id=[int]$_.Id;m=(($_.Message -split [char]10)[0..2] -join ' ').Trim()} })"""
+def xevents(mins=1440):
+    try: j = json.loads(ps(XEPS.replace("%MIN%", str(int(mins))), 90))
+    except Exception: return []
+    for e in j: e["w"] = SEV.get(e["id"], "Defender detection" if e["id"] in (1116, 1117) else "Event")
+    return j
+XE = {"on": False, "seen": set(), "new": []}
+def xe_loop():
+    first = True
+    while XE["on"]:
+        try:
+            for e in xevents(10 if first else 6):
+                k = (e["t"], e["id"], e["m"][:60])
+                if k in XE["seen"]: continue
+                XE["seen"].add(k)
+                if not first: XE["new"].append(e); tell(f"Security event: {e['w']} - {e['m'][:140]}")
+            first = False
+        except Exception: pass
+        for _ in range(60):
+            if not XE["on"]: break
+            time.sleep(1)
+def xeset(b):
+    if b["op"] == "on" and not XE["on"]: XE["on"] = True; threading.Thread(target=xe_loop, daemon=True).start()
+    elif b["op"] == "off": XE["on"] = False
+    elif b["op"] == "clear": XE["new"] = []
+    return {"on": XE["on"], "new": XE["new"][-50:]}
+def auditpol():
+    guids = ("{0CCE9215-69AE-11D9-BED3-505054503030}", "{0CCE9235-69AE-11D9-BED3-505054503030}", "{0CCE9237-69AE-11D9-BED3-505054503030}", "{0CCE9227-69AE-11D9-BED3-505054503030}", "{0CCE922F-69AE-11D9-BED3-505054503030}")
+    hist_add("Audit policy enabled", "logon, accounts, groups, scheduled tasks, policy changes")
+    return "\n".join(sh(["auditpol", "/set", "/subcategory:" + g_, "/success:enable", "/failure:enable"]).strip() for g_ in guids)
+def vsec(send=False, model=None):
+    try: c = seccheck()
+    except Exception: c = []
+    k = [x for x in c if x["ok"] is not None]; bad = [x["n"] for x in k if not x["ok"]]; ev = xevents(10080)[:15]
+    facts = (f"Security score: {sum(1 for x in k if x['ok'])} of {len(k)} checks passed. Failing: {', '.join(bad) or 'none'}.\nSuspicious process check: {'; '.join(fakeprocs())[:300]}\nSecurity events in the last 7 days:\n" + ("\n".join(f"  {e['t']} {e['w']}" for e in ev) or "  none"))
+    try: txt = _ollama_chat(model or "llama3.2:3b", [{"role": "system", "content": "You write a short weekly PC security summary for a non-expert. At most 7 lines. Start with a one-line verdict, then the top 2 or 3 things to do. Use only the facts given."}, {"role": "user", "content": facts}], timeout=180)
+    except Exception: txt = "(Vision wasn't available, so these are the raw facts.)\n" + facts
+    if send: tell("Weekly security summary\n" + txt)
+    return txt
+SCH_TASKS["vsec"] = ("Vision weekly security summary (to Discord)", lambda: vsec(True))
+RMAP.update({k: ["~"] for k in ("quar", "shred", "sandbox", "blocklist", "canary", "upnp", "xeset", "xeaudit", "secfix", "traceclean", "cmset", "pwset")})
+
 # ---- dashboard helpers: RAM trim, native Windows tools ----
 def trim():
     k, pa = ctypes.windll.kernel32, ctypes.windll.psapi
@@ -1816,6 +2254,7 @@ APPS = {"PowerToys": "Microsoft.PowerToys", "7-Zip": "7zip.7zip", "VLC": "VideoL
         "Everything": "voidtools.Everything", "Notepad++": "Notepad++.Notepad++", "Wireshark": "WiresharkFoundation.Wireshark"}
 MAINT = {"dns": "ipconfig /flushdns", "winsock": "netsh winsock reset", "sfc": "sfc /scannow", "dism": "DISM /Online /Cleanup-Image /RestoreHealth",
          "restore": 'powershell -NoProfile -Command "Checkpoint-Computer -Description Toolbox -RestorePointType MODIFY_SETTINGS"',
+         "wipefree": 'cipher /w:%SystemDrive%\\',
          "spooler": 'net stop spooler & del /Q /F /S "%systemroot%\\System32\\spool\\PRINTERS\\*.*" & net start spooler',
          "ctxclassic": 'reg add "HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\\InprocServer32" /ve /d "" /f & taskkill /f /im explorer.exe & start explorer.exe',
          "ctxmodern": 'reg delete "HKCU\\Software\\Classes\\CLSID\\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}" /f & taskkill /f /im explorer.exe & start explorer.exe',
@@ -1878,730 +2317,6 @@ def cap_start():
     CAP["on"] = True
     threading.Thread(target=sniff, args=(s,), daemon=True).start()
     return {"ip": ip}
-
-# ---- v11: Code Studio (built-in IDE: editor, run/build, debugger, git, packages, toolchains) ----
-STF = os.path.join(os.path.expanduser("~"), ".toolbox_studio.json")
-SDIR = os.path.join(os.path.expanduser("~"), ".toolbox_studio")
-WIN = os.name == "nt"
-S_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "bin", "obj", "target", ".vs", ".build", "dist", "build"}
-RUN = {"id": 0, "out": "", "base": 0, "run": False, "code": None, "p": None, "probs": [], "kind": ""}
-DBG = {"on": False, "conn": None, "state": None, "seq": 0, "reply": None, "rseq": 0}
-RLOCK = threading.Lock()
-
-def st_cfg(**kw):
-    try:
-        with open(STF, encoding="utf-8") as h: c = json.load(h)
-    except Exception: c = {}
-    if kw:
-        c.update(kw)
-        with open(STF, "w", encoding="utf-8") as h: json.dump(c, h)
-    return c
-
-def st_path_refresh():
-    """Pick up PATH changes made by installers without restarting the toolbox."""
-    if not WIN: return
-    try:
-        import winreg
-        have = os.environ.get("PATH", "").split(os.pathsep)
-        for hive, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"), (winreg.HKEY_CURRENT_USER, "Environment")):
-            try:
-                with winreg.OpenKey(hive, key) as k:
-                    for d in os.path.expandvars(winreg.QueryValueEx(k, "Path")[0]).split(os.pathsep):
-                        if d and d not in have: have.append(d)
-            except OSError: pass
-        os.environ["PATH"] = os.pathsep.join(have)
-    except Exception: pass
-
-def st_which(c):
-    p = shutil.which(c)
-    return None if p and "windowsapps" in p.lower() and c.startswith("python") else p   # skip the Microsoft Store stub
-
-def st_python(root=""):
-    for v in (".venv", "venv"):
-        p = os.path.join(root, v, "Scripts" if WIN else "bin", "python.exe" if WIN else "python")
-        if root and os.path.isfile(p): return p
-    p = st_which("python") or st_which("python3")
-    if p: return p
-    if not getattr(sys, "frozen", False): return sys.executable
-    raise Exception("Python is not installed. Open the Toolchains tab and install it.")
-
-def st_need(c, label):
-    p = st_which(c)
-    if not p: raise Exception(label + " is not installed. Open the Toolchains tab and install it.")
-    return p
-
-def st_out(c, t=30):
-    """Like sh(), but reads UTF-8 (git, vswhere and most dev tools print UTF-8)."""
-    try:
-        p = subprocess.run(c, capture_output=True, timeout=t, creationflags=NW, env=st_env())
-        return (p.stdout + p.stderr).decode("utf-8", "replace").replace("\r\n", "\n")
-    except Exception as e: return str(e)
-
-def st_vs():
-    v = os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft Visual Studio", "Installer", "vswhere.exe")
-    if not os.path.isfile(v): return []
-    try: return json.loads(st_out([v, "-all", "-prerelease", "-products", "*", "-format", "json", "-utf8"], 20))
-    except Exception: return []
-
-def st_vsfile(rel):
-    for i in st_vs():
-        p = os.path.join(i.get("installationPath", ""), rel)
-        if os.path.isfile(p): return p
-
-def st_detect():
-    st_path_refresh()
-    o = []
-    for n, c, a in (("Python", "python", "--version"), ("Node.js", "node", "--version"), ("npm", "npm", "--version"), (".NET SDK", "dotnet", "--version"),
-                    ("Git", "git", "--version"), ("Java (JDK)", "javac", "-version"), ("Go", "go", "version"), ("Rust", "rustc", "--version"),
-                    ("GCC (C/C++)", "g++", "--version"), ("GDB debugger", "gdb", "--version"), ("Clang", "clang", "--version"), ("CMake", "cmake", "--version")):
-        p = st_which(c) or (st_which("python3") if c == "python" else None)
-        o.append([n, (st_out([p, a], 20).strip().splitlines() or ["installed"])[0][:80] if p else "", p or ""])
-    for i in st_vs(): o.append([i.get("displayName", "Visual Studio"), i.get("installationVersion", ""), i.get("installationPath", "")])
-    dv = st_vsfile(r"VC\Auxiliary\Build\vcvarsall.bat")
-    o.append(["MSVC C++ compiler", "ready" if dv else "", dv or ""])
-    return o
-
-_VSW = "--passive --wait --norestart --includeRecommended"
-S_INST = {
-    "python": ("Python 3.13", "Python.Python.3.13", ""), "node": ("Node.js LTS (includes npm)", "OpenJS.NodeJS.LTS", ""),
-    "dotnet": (".NET 10 SDK (C#, F#)", "Microsoft.DotNet.SDK.10", ""), "git": ("Git", "Git.Git", ""),
-    "jdk": ("Java JDK 25", "Microsoft.OpenJDK.25", ""), "go": ("Go", "GoLang.Go", ""), "rust": ("Rust (rustup)", "Rustlang.Rustup", ""),
-    "gcc": ("GCC + GDB for C/C++ (WinLibs)", "BrechtSanders.WinLibs.POSIX.UCRT", ""), "cmake": ("CMake", "Kitware.CMake", ""),
-    "buildtools": ("MSVC C++ Build Tools (several GB)", "Microsoft.VisualStudio.BuildTools", _VSW + " --add Microsoft.VisualStudio.Workload.VCTools"),
-    "vs": ("Visual Studio Community with C++ and .NET desktop (10+ GB)", "Microsoft.VisualStudio.Community", _VSW + " --add Microsoft.VisualStudio.Workload.NativeDesktop --add Microsoft.VisualStudio.Workload.ManagedDesktop"),
-    "vscode": ("VS Code", "Microsoft.VisualStudioCode", "")}
-def st_install(ids):
-    return job([f"winget install -e --id {S_INST[k][1]} {WG}" + (f' --override "{S_INST[k][2]}"' if S_INST[k][2] else "") for k in ids if k in S_INST])
-
-# --- files ---
-def st_tree(p):
-    o = []
-    with os.scandir(p) as it:
-        for e in it:
-            try: d = e.is_dir()
-            except OSError: continue
-            if e.name != ".git": o.append([e.name, e.path, d])
-    return sorted(o, key=lambda x: (not x[2], x[0].lower()))[:1500]
-
-def st_walk(root, limit=6000):
-    n, end = 0, time.time() + 8
-    for d, ds, fs in os.walk(root):
-        ds[:] = [x for x in ds if x not in S_SKIP]
-        for f in fs:
-            yield os.path.join(d, f); n += 1
-            if n >= limit or time.time() > end: return
-
-def st_read(p):
-    if os.path.getsize(p) > 2e6: raise Exception("File too big for the editor (over 2 MB)")
-    with open(p, "rb") as h: raw = h.read()
-    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"): enc = "utf-16"
-    elif b"\x00" in raw[:4096]: raise Exception("This looks like a binary file")
-    else:
-        enc = "utf-8-sig" if raw[:3] == b"\xef\xbb\xbf" else "utf-8"
-        try: raw.decode(enc)
-        except UnicodeDecodeError: enc = "cp1252"
-    t = raw.decode(enc, "strict" if enc != "cp1252" else "replace")
-    return {"text": t.replace("\r\n", "\n"), "eol": "\r\n" if "\r\n" in t else "\n", "enc": enc, "mtime": str(os.stat(p).st_mtime_ns)}
-
-def st_save(b):
-    p = b["path"]
-    if b.get("mtime") and os.path.exists(p) and str(os.stat(p).st_mtime_ns) != b["mtime"] and not b.get("force"): return {"conflict": True}
-    t = b["text"].replace("\r\n", "\n").replace("\n", b.get("eol") or ("\r\n" if WIN else "\n"))
-    try: data = t.encode(b.get("enc") or "utf-8")
-    except UnicodeEncodeError: raise Exception("This file's old encoding cannot hold some of the new characters")
-    with open(p, "wb") as h: h.write(data)
-    o = {"mtime": str(os.stat(p).st_mtime_ns), "probs": []}
-    if p.lower().endswith((".py", ".pyw")):
-        try: compile(t.replace("\r\n", "\n"), p, "exec")
-        except SyntaxError as e: o["probs"] = [{"f": p, "l": e.lineno or 1, "c": e.offset or 1, "s": "error", "m": e.msg}]
-        except ValueError: pass
-    return o
-
-def st_child(parent, name):
-    if not name or name in (".", "..") or re.search(r'[\\/:*?"<>|\x00]', name): raise Exception("That is not a valid file name")
-    if not os.path.isdir(parent): raise Exception("Folder not found")
-    p = os.path.join(parent, name)
-    if os.path.exists(p): raise Exception("That name already exists")
-    return p
-
-def st_search(root, q, case):
-    if not q: return []
-    o, n = [], q if case else q.lower()
-    for p in st_walk(root):
-        try:
-            if os.path.getsize(p) > 1e6: continue
-            with open(p, "rb") as h: raw = h.read()
-            if b"\x00" in raw[:2048]: continue
-            for i, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
-                if n in (line if case else line.lower()):
-                    o.append([p, i, line.strip()[:200]])
-                    if len(o) >= 500: return o
-        except OSError: pass
-    return o
-
-# --- project templates ---
-_CS = 'Console.Write("What is your name? ");\nvar name = Console.ReadLine();\nConsole.WriteLine($"Hello, {name}!");\n'
-S_TPL = {
-    "py": ("Python console app", "main.py", {"main.py": 'def main():\n    name = input("What is your name? ")\n    print(f"Hello, {name}!")\n\n\nif __name__ == "__main__":\n    main()\n', "requirements.txt": ""}),
-    "pygui": ("Python window app (tkinter)", "main.py", {"main.py": 'import tkinter as tk\n\nroot = tk.Tk()\nroot.title("My app")\nroot.geometry("360x200")\nlabel = tk.Label(root, text="Hello!")\nlabel.pack(pady=30)\ntk.Button(root, text="Click me", command=lambda: label.config(text="Clicked!")).pack()\nroot.mainloop()\n'}),
-    "node": ("Node.js app", "index.js", {"index.js": 'const name = process.argv[2] ?? "world";\nconsole.log(`Hello, ${name}!`);\n', "package.json": '{\n  "name": "app",\n  "version": "1.0.0",\n  "scripts": { "start": "node index.js" }\n}\n'}),
-    "web": ("Website (HTML, CSS, JS)", "index.html", {"index.html": '<!doctype html>\n<html>\n<head>\n  <meta charset="utf-8">\n  <title>My site</title>\n  <link rel="stylesheet" href="style.css">\n</head>\n<body>\n  <h1>Hello!</h1>\n  <button id="b">Click me</button>\n  <script src="app.js"></script>\n</body>\n</html>\n', "style.css": "body { font-family: system-ui, sans-serif; margin: 40px; background: #fff; color: #111; }\n", "app.js": 'document.getElementById("b").onclick = () => alert("It works");\n'}),
-    "c": ("C console app", "main.c", {"main.c": '#include <stdio.h>\n\nint main(void) {\n    printf("Hello from C!\\n");\n    return 0;\n}\n'}),
-    "cpp": ("C++ console app", "main.cpp", {"main.cpp": '#include <iostream>\n#include <string>\n\nint main() {\n    std::string name;\n    std::cout << "What is your name? " << std::flush;\n    std::getline(std::cin, name);\n    std::cout << "Hello, " << name << "!\\n";\n}\n'}),
-    "cs": ("C# console app (.NET)", "Program.cs", {"dotnet": "console", "Program.cs": _CS}),
-    "winforms": ("C# Windows Forms app (.NET)", "Form1.cs", {"dotnet": "winforms"}),
-    "wpf": ("C# WPF app (.NET)", "MainWindow.xaml", {"dotnet": "wpf"}),
-    "webapi": ("C# Web API (.NET)", "Program.cs", {"dotnet": "webapi"}),
-    "java": ("Java console app", "Main.java", {"Main.java": 'public class Main {\n    public static void main(String[] args) {\n        System.out.println("Hello from Java!");\n    }\n}\n'}),
-    "go": ("Go app", "main.go", {"main.go": 'package main\n\nimport "fmt"\n\nfunc main() {\n\tfmt.Println("Hello from Go!")\n}\n', "go.mod": "module app\n\ngo 1.22\n"}),
-    "rust": ("Rust app (Cargo)", "src/main.rs", {"src/main.rs": 'fn main() {\n    println!("Hello from Rust!");\n}\n', "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n'}),
-    "ps": ("PowerShell script", "script.ps1", {"script.ps1": '$name = "world"\nWrite-Output "Hello, $name!"\n'})}
-
-def st_new(parent, name, tpl):
-    if tpl not in S_TPL: raise Exception("Unknown template")
-    if not re.match(r"^[A-Za-z][\w.\-]{0,60}$", name or ""): raise Exception("Project names start with a letter and use letters, digits, . _ -")
-    parent = parent or os.path.join(os.path.expanduser("~"), "source", "repos")
-    os.makedirs(parent, exist_ok=True)
-    root, files = os.path.join(parent, name), S_TPL[tpl][2]
-    if os.path.exists(root) and os.listdir(root): raise Exception("That folder already exists and is not empty")
-    kind = files.get("dotnet")
-    if kind:
-        exe = st_need("dotnet", "The .NET SDK")
-        out = st_out([exe, "new", kind, "-n", name, "-o", root], 120)
-        if not glob.glob(os.path.join(root, "*.csproj")): raise Exception(out.strip()[-600:] or "dotnet new failed")
-    os.makedirs(root, exist_ok=True)
-    for rel, text in files.items():
-        if rel == "dotnet": continue
-        p = os.path.join(root, *rel.split("/")); os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as h: h.write(text)
-    main = os.path.join(root, *S_TPL[tpl][1].split("/"))
-    return {"root": root, "main": main if os.path.isfile(main) else ""}
-
-# --- process runner with live output and stdin ---
-S_PR = [
-    (re.compile(r'^\s*File "(?P<f>[^"<>]+)", line (?P<l>\d+)'), "py"),
-    (re.compile(r"^\s*(?:\d+>)?(?P<f>(?:[A-Za-z]:)?[^:()\n]+?)\((?P<l>\d+)(?:,(?P<c>\d+))?\)\s*:\s*(?:fatal )?(?P<s>error|warning)\s+(?P<m>.+?)(?:\s\[[^\]]+\])?$"), ""),
-    (re.compile(r"^\s*(?:vet: )?(?P<f>(?:[A-Za-z]:)?[^:\n]+?\.\w+):(?P<l>\d+):(?:(?P<c>\d+):)?\s*(?:(?:fatal )?(?P<s>error|warning)(?:\[\w+\])?:\s*)?(?P<m>.+)$"), ""),
-    (re.compile(r"^(?:file://)?(?P<f>(?:[A-Za-z]:)?[^:\n]+\.[cm]?[jt]s):(?P<l>\d+)$"), "py"),
-    (re.compile(r"^\s*--> (?P<f>.+?):(?P<l>\d+):(?P<c>\d+)\s*$"), "rs")]
-def st_problems(text, cwd):
-    o, seen, last, py = [], set(), ("error", ""), []
-    for line in text.splitlines():
-        h = re.match(r"^(error|warning)(?:\[\w+\])?: (.+)$", line)
-        if h: last = h.groups()
-        if py and re.match(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt|Warning)\b", line):
-            py[-1]["m"] = line[:300]; o.append(py[-1]); py = []
-        for rx, kind in S_PR:
-            m = rx.match(line)
-            if not m: continue
-            g = m.groupdict(); f = g["f"].strip()
-            f = os.path.normpath(f if os.path.isabs(f) else os.path.join(cwd, f))
-            if not os.path.isfile(f) or (g.get("m") or "").startswith("note:"): continue
-            x = {"f": f, "l": int(g["l"]), "c": int(g.get("c") or 1), "s": g.get("s") or (last[0] if kind == "rs" else "error"), "m": (g.get("m") or (last[1] if kind == "rs" else "")).strip()[:300]}
-            if kind == "py": py.append(x)
-            elif (f, x["l"], x["m"]) not in seen: seen.add((f, x["l"], x["m"])); o.append(x)
-            break
-    return o[:200]
-
-def st_emit(t):
-    with RLOCK:
-        RUN["out"] += t
-        if len(RUN["out"]) > 400000:
-            cut = len(RUN["out"]) - 300000; RUN["out"] = RUN["out"][cut:]; RUN["base"] += cut
-
-def st_killtree(p):
-    try:
-        root = psutil.Process(p.pid)
-        for c in root.children(recursive=True) + [root]:
-            try: c.kill()
-            except psutil.Error: pass
-    except psutil.Error: pass
-
-def st_env(extra=None):
-    e = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", DOTNET_NOLOGO="1", DOTNET_CLI_UI_LANGUAGE="en", VSLANG="1033", GIT_TERMINAL_PROMPT="0", GIT_PAGER="cat")
-    e.update(extra or {}); return e
-
-def st_start(steps, cwd, kind="run", env=None):
-    """steps: list of argv lists (or a string for the terminal). They run in order and stop at the first failure."""
-    with RLOCK:
-        if RUN["run"]: raise Exception("Something is already running. Press Stop first.")
-        RUN.update(id=RUN["id"] + 1, out="", base=0, run=True, code=None, p=None, probs=[], kind=kind, stop=False)
-    def w():
-        import codecs
-        code, whole = 0, []
-        try:
-            for c in steps:
-                if RUN["stop"]: break
-                if callable(c): c = c()
-                st_emit("> " + (c if isinstance(c, str) else " ".join(f'"{x}"' if " " in x else x for x in c)) + "\n")
-                p = subprocess.Popen(c, shell=isinstance(c, str), cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NW, env=st_env(env))
-                RUN["p"] = p
-                dec = codecs.getincrementaldecoder("utf-8")("replace")
-                for ch in iter(lambda: p.stdout.read1(4096), b""):
-                    t = dec.decode(ch).replace("\r\n", "\n"); whole.append(t); st_emit(t)
-                    if len(whole) > 4000: del whole[:2000]
-                code = p.wait()
-                if code: break
-        except Exception as e: st_emit(f"\n{e}\n"); code = -1
-        RUN["probs"] = st_problems("".join(whole), cwd)
-        st_emit(f"\n[{'stopped' if RUN['stop'] else 'finished'}, exit code {code}]\n")
-        RUN.update(run=False, code=code, p=None)
-    threading.Thread(target=w, daemon=True).start()
-    return {"id": RUN["id"]}
-
-def st_stop():
-    RUN["stop"] = True
-    if RUN["p"]: st_killtree(RUN["p"])
-    return {}
-
-def st_stdin(t):
-    p = RUN["p"]
-    if not (p and p.poll() is None): raise Exception("Nothing is waiting for input")
-    st_emit(t + "\n"); p.stdin.write((t + "\n").encode()); p.stdin.flush(); return {}
-
-def st_poll(since):
-    with RLOCK:
-        start = max(0, since - RUN["base"])
-        o = {"id": RUN["id"], "out": RUN["out"][start:], "next": RUN["base"] + len(RUN["out"]), "run": RUN["run"], "code": RUN["code"], "probs": RUN["probs"], "kind": RUN["kind"]}
-    o["dbg"] = {"on": DBG["on"], "seq": DBG["seq"], "state": DBG["state"], "rseq": DBG["rseq"], "reply": DBG["reply"]}
-    return o
-
-def st_args(s): return [a or b for a, b in re.findall(r'"([^"]*)"|(\S+)', s or "")]
-def st_exe(root, name): 
-    d = os.path.join(root, ".build"); os.makedirs(d, exist_ok=True)
-    return os.path.join(d, name + (".exe" if WIN else ""))
-
-def st_cc(root, f, args, action, debug=False):
-    cpp = not f.lower().endswith(".c")
-    exe, here = st_exe(root, os.path.splitext(os.path.basename(f))[0]), os.path.dirname(f)
-    def has_main(p):
-        try:
-            with open(p, encoding="utf-8", errors="replace") as h: return bool(re.search(r"\b(int|void|auto)\s+w?[mM]ain\s*\(", h.read()))
-        except OSError: return False
-    src = [f] + [os.path.join(here, x) for x in sorted(os.listdir(here)) if x.lower().endswith((".c",) if not cpp else (".cpp", ".cc", ".cxx")) and os.path.join(here, x) != f and not has_main(os.path.join(here, x))]
-    gnu = st_which("g++" if cpp else "gcc") or st_which("clang++" if cpp else "clang")
-    vc = st_vsfile(r"VC\Auxiliary\Build\vcvarsall.bat")
-    if gnu: steps = [[gnu, "-g", "-O0", "-Wall", "-std=c++20" if cpp else "-std=c17", *src, "-o", exe]]
-    elif vc:
-        q = lambda s: '"' + s.replace("%", "%%") + '"'
-        bat, obj = os.path.join(root, ".build", "_cl.bat"), os.path.join(root, ".build") + os.sep
-        with open(bat, "w", encoding="utf-8") as h:
-            h.write("@echo off\nchcp 65001 >nul\ncall " + q(vc) + " x64 >nul\ncl /nologo /Zi /EHsc /W3 " + ("/std:c++20 " if cpp else "/std:c17 ") + " ".join(map(q, src))
-                    + " /Fe:" + q(exe) + " /Fo" + q(obj + os.sep) + " /Fd" + q(obj + os.sep) + "\n")
-        steps = [["cmd", "/c", bat]]
-    else: raise Exception("No C/C++ compiler found. Open the Toolchains tab and install GCC or the MSVC Build Tools.")
-    if debug:
-        gdb = st_need("gdb", "GDB (installed with the GCC toolchain)")
-        if not gnu: raise Exception("The console debugger needs GCC. For MSVC builds, use Open in Visual Studio.")
-        return steps, [gdb, "-q", "--args", exe, *args], exe
-    return steps + ([[exe, *args]] if action == "run" else []), None, exe
-
-def st_find_project(root):
-    for pat in ("*.sln", "*.slnx", "*.csproj", "*.fsproj", "*.vbproj", "*.vcxproj", "Cargo.toml", "go.mod", "CMakeLists.txt", "pom.xml", "package.json", "Makefile"):
-        m = sorted(glob.glob(os.path.join(glob.escape(root), pat)))
-        if m: return m[0]
-    return ""
-
-def st_newest_exe(root, config):
-    def find():
-        l = [p for p in glob.glob(os.path.join(glob.escape(root), "**", "*.exe"), recursive=True) if not re.search(r"[\\/](CMakeFiles|obj)[\\/]", p)]
-        pref = [p for p in l if config.lower() in p.lower().split(os.sep)] or l
-        if not pref: raise Exception("The build finished but no .exe was found")
-        return [max(pref, key=os.path.getmtime)]
-    return find
-
-def st_plan(root, f, action, args, config="Debug", use_proj=True):
-    """Returns (steps, cwd) for run / build / test / clean."""
-    proj, name = st_find_project(root) if use_proj else "", ""
-    if proj: name = os.path.basename(proj).lower()
-    if config not in ("Debug", "Release"): config = "Debug"
-    if name.endswith((".sln", ".slnx", ".csproj", ".fsproj", ".vbproj", ".vcxproj")):
-        cpp = name.endswith(".vcxproj") or (name.endswith((".sln", ".slnx")) and glob.glob(os.path.join(glob.escape(root), "**", "*.vcxproj"), recursive=True))
-        if cpp:
-            ms = st_vsfile(r"MSBuild\Current\Bin\MSBuild.exe")
-            if not ms: raise Exception("C++ projects need MSBuild. Install the MSVC Build Tools from the Toolchains tab.")
-            if action == "test": raise Exception("Run C++ tests from Visual Studio")
-            steps = [[ms, proj, "/m", "/nologo", f"/p:Configuration={config}", "/t:" + ("Clean" if action == "clean" else "Build")]]
-            if action == "run":
-                find = st_newest_exe(root, config); steps.append(lambda: find() + args)
-            return steps, root
-        d = st_need("dotnet", "The .NET SDK")
-        if action == "run":
-            ps_ = glob.glob(os.path.join(glob.escape(root), "*.*proj")) or [p for p in st_walk(root) if p.endswith(("proj",)) and p.endswith((".csproj", ".fsproj", ".vbproj"))]
-            if not ps_: raise Exception("No runnable .NET project found")
-            return [[d, "run", "--project", ps_[0], "-c", config, *(["--", *args] if args else [])]], root
-        return [[d, action, proj, *([] if action == "clean" else ["-c", config])]], root
-    if name == "cargo.toml":
-        c = st_need("cargo", "Rust")
-        return [[c, action, *(["--release"] if config == "Release" and action != "clean" else []), *(["--", *args] if args and action == "run" else [])]], root
-    if name == "go.mod":
-        g = st_need("go", "Go")
-        return [[g, *{"run": ["run", "."], "build": ["build", "./..."], "test": ["test", "./..."], "clean": ["clean"]}[action], *(args if action == "run" else [])]], root
-    if name == "cmakelists.txt":
-        c, b = st_need("cmake", "CMake"), os.path.join(root, "build")
-        if action == "clean": return [[c, "--build", b, "--target", "clean"]], root
-        steps = [[c, "-S", root, "-B", b, f"-DCMAKE_BUILD_TYPE={config}"], [c, "--build", b, "--config", config]]
-        if action == "test": steps.append([st_need("ctest", "CMake"), "--test-dir", b, "-C", config, "--output-on-failure"])
-        if action == "run":
-            find = st_newest_exe(b, config); steps.append(lambda: find() + args)
-        return steps, root
-    if name == "pom.xml":
-        m = st_need("mvn", "Maven")
-        return [[m, "-q", *{"run": ["compile", "exec:java"], "build": ["package"], "test": ["test"], "clean": ["clean"]}[action]]], root
-    ext = os.path.splitext(f)[1].lower()
-    if name == "package.json" and (action != "run" or ext not in (".js", ".mjs", ".cjs", ".ts", ".py")):
-        n = st_need("npm", "Node.js")
-        try:
-            with open(proj, encoding="utf-8") as h: sc = json.load(h).get("scripts", {})
-        except Exception: sc = {}
-        want = {"run": "start" if "start" in sc else "dev", "build": "build", "test": "test", "clean": "clean"}[action]
-        if want in sc: return [[n, "run", want]], root
-        if not f: raise Exception(f'package.json has no "{want}" script')
-    if name == "makefile" and action != "run": return [[st_need("make", "Make"), *([] if action == "build" else [action])]], root
-    if not f or not os.path.isfile(f): raise Exception("Open a file or a project folder first")
-    cwd, build = os.path.dirname(f), action == "build"
-    if action in ("test", "clean"):
-        if ext == ".py" and action == "test": return [[st_python(root), "-m", "unittest", "discover", "-v"]], root
-        if action == "clean": shutil.rmtree(os.path.join(root, ".build"), ignore_errors=True); return [[st_python(root), "-c", "print('Cleaned .build')"]], root
-        raise Exception("No tests are set up for this kind of file")
-    if ext in (".py", ".pyw"): return [[st_python(root), *(["-m", "py_compile", f] if build else ["-u", f, *args])]], cwd
-    if ext in (".js", ".mjs", ".cjs", ".ts"): return [[st_need("node", "Node.js"), *(["--check", f] if build else [f, *args])]], cwd
-    if ext in (".c", ".cpp", ".cc", ".cxx"): return st_cc(root, f, args, action)[0], cwd
-    if ext == ".cs": return [[st_need("dotnet", "The .NET 10 SDK"), *(["build", f] if build else ["run", f, *(["--", *args] if args else [])])]], cwd
-    if ext == ".java":
-        if build: return [[st_need("javac", "The Java JDK"), "-d", os.path.join(root, ".build"), f]], cwd
-        return [[st_need("java", "The Java JDK"), f, *args]], cwd
-    if ext == ".go": return [[st_need("go", "Go"), *(["build", "-o", st_exe(root, "app"), f] if build else ["run", f, *args])]], cwd
-    if ext == ".rs":
-        exe = st_exe(root, os.path.splitext(os.path.basename(f))[0])
-        return [[st_need("rustc", "Rust"), "-g", f, "-o", exe]] + ([] if build else [[exe, *args]]), cwd
-    if ext == ".ps1":
-        if build: raise Exception("PowerShell scripts do not need building")
-        return [[st_need("powershell", "PowerShell"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", f, *args]], cwd
-    if ext in (".bat", ".cmd") and WIN and not build: return [["cmd", "/c", f, *args]], cwd
-    if ext == ".sh" and not build: return [[st_need("bash", "Bash"), f, *args]], cwd
-    raise Exception(f"Don't know how to {action} a {ext or 'file without an extension'}")
-
-def st_external(steps, cwd):
-    if not WIN: raise Exception("External console is only available on Windows")
-    if any(callable(c) for c in steps): raise Exception("Turn off External console for this kind of project")
-    os.makedirs(SDIR, exist_ok=True)
-    bat = os.path.join(SDIR, "external.bat")
-    with open(bat, "w", encoding="utf-8") as h:
-        h.write("@echo off\nchcp 65001 >nul\n" + "".join("call " + subprocess.list2cmdline(c).replace("%", "%%") + "\nif errorlevel 1 goto end\n" for c in steps) + ":end\necho.\npause\n")
-    subprocess.Popen(["cmd", "/c", bat], cwd=cwd, creationflags=0x10, env=st_env())
-    return {"external": True}
-
-def st_term(cwd, c):
-    cwd = cwd if os.path.isdir(cwd or "") else os.path.expanduser("~")
-    c = c.strip()
-    if not c: raise Exception("Type a command")
-    m = re.match(r"^cd(?:\s+/d)?\s+(.+)$", c, re.I)
-    if m:
-        n = os.path.abspath(os.path.join(cwd, os.path.expanduser(m[1].strip().strip('"'))))
-        if not os.path.isdir(n): raise Exception("Folder not found")
-        return {"cwd": n}
-    st_start([["powershell", "-NoProfile", "-Command", c] if WIN else c], cwd, "term")
-    return {"cwd": cwd}
-
-# --- Python debugger (runs in your Python; talks back over a private loopback socket) ---
-S_DBG = r'''import bdb, sys, os, json, socket, traceback, types, reprlib
-sock = socket.create_connection(("127.0.0.1", int(os.environ.pop("TB_DBG_PORT"))))
-rf = sock.makefile("r", encoding="utf-8")
-def send(o): sock.sendall((json.dumps(o) + "\n").encode())
-send({"hello": os.environ.pop("TB_DBG_KEY")})
-R = reprlib.Repr(); R.maxstring = R.maxother = 200; R.maxlist = R.maxdict = R.maxtuple = R.maxset = 20
-def show(v):
-    try: return R.repr(v)
-    except Exception as e: return "<repr failed: %s>" % e
-cfg = json.loads(rf.readline())
-main, root = cfg["file"], os.path.normcase(cfg["root"]) + os.sep
-HERE = os.path.normcase(__file__)
-class D(bdb.Bdb):
-    started = False; frames = []
-    def mine(self, f):
-        n = os.path.normcase(f.f_code.co_filename)
-        return n == os.path.normcase(main) or (n.startswith(root) and "site-packages" not in n)
-    def internal(self, f): return f.f_code.co_filename in (bdb.__file__, __file__) or os.path.normcase(f.f_code.co_filename) == HERE
-    def user_line(self, f):
-        if self.internal(f): return self.set_continue()
-        if not self.started:
-            self.started = True
-            if not (cfg["stop"] or self.get_break(self.canonic(f.f_code.co_filename), f.f_lineno)): return self.set_continue()
-        if not self.mine(f): return self.set_return(f)
-        self.pause(f, "paused")
-    def user_return(self, f, value):
-        if f.f_back and not self.internal(f.f_back): self.set_step()
-    def bps(self, m):
-        self.clear_all_breaks()
-        for path, lines in m.items():
-            for n in lines: self.set_break(path, n)
-    def pause(self, f, why, tb=None):
-        fr = []
-        if tb:
-            while tb:
-                if not self.internal(tb.tb_frame): fr.append((tb.tb_frame, tb.tb_lineno))
-                tb = tb.tb_next
-            fr.reverse()
-        else:
-            x = f
-            while x and not self.internal(x): fr.append((x, x.f_lineno)); x = x.f_back
-        if not fr: return
-        def local(i):
-            d = fr[i][0].f_locals
-            return [[k, type(v).__name__, show(v)] for k, v in list(d.items())[:200] if not (k.startswith("__") and k.endswith("__"))]
-        send({"ev": "stop", "why": why, "file": fr[0][0].f_code.co_filename, "line": fr[0][1], "frame": 0,
-              "stack": [[x.f_code.co_name, x.f_code.co_filename, n] for x, n in fr], "locals": local(0)})
-        while True:
-            s = rf.readline()
-            if not s: os._exit(1)
-            m = json.loads(s); c = m["cmd"]
-            if c == "bps": self.bps(m["bps"]); continue
-            if c == "frame":
-                i = max(0, min(len(fr) - 1, int(m["i"])))
-                send({"ev": "frame", "frame": i, "locals": local(i)}); continue
-            if c == "eval":
-                x = fr[max(0, min(len(fr) - 1, int(m.get("i", 0))))][0]
-                try:
-                    try: r = show(eval(m["expr"], x.f_globals, x.f_locals))
-                    except SyntaxError: exec(m["expr"], x.f_globals, x.f_locals); r = "ok"
-                except BaseException as e: r = "%s: %s" % (type(e).__name__, e)
-                sys.stdout.flush(); send({"ev": "eval", "expr": m["expr"], "value": r}); continue
-            send({"ev": "go"})
-            if tb is None and why == "paused":
-                if c == "step": self.set_step()
-                elif c == "next": self.set_next(f)
-                elif c == "out": self.set_return(f)
-                elif c == "quit": self.set_quit()
-                else: self.set_continue()
-            return
-dbg = D()
-dbg.bps(cfg["bps"])
-mod = types.ModuleType("__main__"); mod.__file__ = main
-keep = sys.modules["__main__"]; sys.modules["__main__"] = mod
-sys.argv = [main] + cfg["args"]; sys.path[0] = os.path.dirname(main)
-code = 0
-try:
-    with open(main, "rb") as h: co = compile(h.read(), main, "exec")
-    dbg.run(co, mod.__dict__)
-except SystemExit as e: code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
-except BaseException as e:
-    sys.settrace(None); code = 1
-    t = e.__traceback__
-    while t and t.tb_frame.f_code.co_filename in (bdb.__file__, __file__): t = t.tb_next
-    sys.stdout.flush(); traceback.print_exception(type(e), e, t); sys.stderr.flush()
-    if e.__traceback__ and not isinstance(e, SyntaxError): dbg.pause(None, "exception: %s: %s" % (type(e).__name__, str(e)[:200]), e.__traceback__)
-sys.stdout.flush()
-sys.exit(code)
-'''
-
-def st_bps(m): return {p: [int(n) for n in l] for p, l in (m or {}).items() if l}
-def st_debug_py(root, f, args, bps, stop):
-    py = st_python(root)
-    os.makedirs(SDIR, exist_ok=True)
-    helper = os.path.join(SDIR, "pydbg.py")
-    with open(helper, "w", encoding="utf-8") as h: h.write(S_DBG)
-    srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1); srv.settimeout(15)
-    key = secrets.token_hex(16)
-    try: st_start([[py, "-u", helper]], os.path.dirname(f), "debug", {"TB_DBG_PORT": str(srv.getsockname()[1]), "TB_DBG_KEY": key})
-    except Exception: srv.close(); raise
-    DBG.update(on=True, conn=None, state=None, seq=DBG["seq"] + 1, reply=None)
-    def w():
-        try:
-            c, _ = srv.accept(); c.settimeout(None)
-            r = c.makefile("r", encoding="utf-8")
-            if not secrets.compare_digest(json.loads(r.readline()).get("hello", ""), key): c.close(); return
-            c.sendall((json.dumps({"file": f, "root": root, "args": args, "bps": st_bps(bps), "stop": bool(stop)}) + "\n").encode())
-            DBG["conn"] = c
-            for line in r:
-                m = json.loads(line)
-                if m["ev"] == "stop": DBG["state"] = m; DBG["seq"] += 1
-                elif m["ev"] == "frame": DBG["state"] = dict(DBG["state"], frame=m["frame"], locals=m["locals"]); DBG["seq"] += 1
-                elif m["ev"] == "eval": DBG["reply"] = m; DBG["rseq"] += 1
-                elif m["ev"] == "go": DBG["state"] = None; DBG["seq"] += 1
-        except (OSError, ValueError): pass
-        finally:
-            srv.close(); DBG.update(on=False, conn=None, state=None, seq=DBG["seq"] + 1)
-    threading.Thread(target=w, daemon=True).start()
-    return {"mode": "py"}
-
-def st_debug(b):
-    root, f, args = b.get("root") or "", b.get("file") or "", st_args(b.get("args"))
-    if not os.path.isfile(f): raise Exception("Open the file you want to debug")
-    root = root if os.path.isdir(root) else os.path.dirname(f)
-    ext, bps = os.path.splitext(f)[1].lower(), st_bps(b.get("bps"))
-    if ext in (".py", ".pyw"): return st_debug_py(root, f, args, bps, b.get("stop"))
-    if ext in (".js", ".mjs", ".cjs", ".ts"):
-        st_start([[st_need("node", "Node.js"), "inspect", f, *args]], os.path.dirname(f), "debug")
-        return {"mode": "node", "init": [f"setBreakpoint({json.dumps(os.path.basename(p))}, {n})" for p, l in bps.items() for n in l]}
-    if ext in (".c", ".cpp", ".cc", ".cxx"):
-        steps, gdb, _ = st_cc(root, f, args, "build", True)
-        init = [f'break "{p}":{n}'.replace("\\", "/") for p, l in bps.items() for n in l] or ["break main"]
-        st_start(steps + [gdb[:1] + ["-q"] + [x for c in ["set pagination off", "set confirm off", *init, "run"] for x in ("-ex", c)] + gdb[2:]], os.path.dirname(f), "debug")
-        return {"mode": "gdb"}
-    raise Exception("Built-in debugging covers Python, JavaScript and C/C++ (GCC). For C# and other projects, use Open in Visual Studio.")
-
-def st_dbgcmd(b):
-    c = DBG["conn"]
-    if not c: raise Exception("The debugger is not running")
-    m = {"cmd": b["cmd"], "i": int(b.get("i", 0)), "expr": str(b.get("expr", "")), "bps": st_bps(b.get("bps"))}
-    if m["cmd"] != "bps" and not DBG["state"]: raise Exception("The program is running. Wait for a breakpoint, or press Stop.")
-    if m["cmd"] != "bps" or DBG["state"]: c.sendall((json.dumps(m) + "\n").encode())
-    return {}
-
-# --- git and packages ---
-def st_git(b):
-    git = st_need("git", "Git"); root, k, v = b.get("root") or "", b["k"], str(b.get("v", "")).strip()
-    if k == "clone":
-        if not re.match(r"^(https://|ssh://|git@)[\w.\-@:/~%+]+$", v): raise Exception("Paste an https or ssh repository address")
-        dest = b.get("dest") or os.path.join(os.path.expanduser("~"), "source", "repos")
-        os.makedirs(dest, exist_ok=True)
-        name = re.sub(r"\.git$", "", v.rstrip("/").split("/")[-1].split(":")[-1])
-        if not re.match(r"^\w[\w.\-]*$", name): raise Exception("Could not work out a folder name from that address")
-        st_start([[git, "clone", "--progress", "--", v, os.path.join(dest, name)]], dest, "git")
-        return {"root": os.path.join(dest, name)}
-    if not os.path.isdir(root): raise Exception("Open a folder first")
-    g = [git, "-c", "core.quotepath=off", "-C", root]
-    if k == "status":
-        top = st_out(g + ["rev-parse", "--show-toplevel"], 20).strip()
-        if not os.path.isdir(top): return {"repo": False}
-        r = st_out(g + ["status", "--porcelain=v1", "-b", "-z", "--untracked-files=all"], 30).split("\0")
-        files, i = [], 1
-        while i < len(r):
-            e = r[i]; i += 1
-            if len(e) < 4: continue
-            files.append([e[0], e[1], e[3:]])
-            if e[0] in "RC": i += 1
-        br = st_out(g + ["branch", "--format=%(refname:short)"], 20).split()
-        return {"repo": True, "top": os.path.normpath(top), "head": r[0].replace("## ", ""), "files": files[:500], "branches": br[:100], "log": st_out(g + ["log", "--oneline", "--decorate", "-25"], 20) if st_out(g + ["rev-list", "-n1", "--all"], 20).strip() else "No commits yet"}
-    top = st_out(g + ["rev-parse", "--show-toplevel"], 20).strip()
-    if os.path.isdir(top): g[-1] = top
-    if k == "init": return {"out": st_out(g + ["init"], 30)}
-    if k == "stage": return {"out": st_out(g + ["add", "-A", "--", v or "."], 60)}
-    if k == "unstage": return {"out": st_out(g + ["reset", "-q", "--", v or "."], 30)}
-    if k == "diff":
-        o = st_out(g + ["diff", "HEAD", "--", v or "."], 30)
-        if not o.strip() and v and os.path.isfile(os.path.join(g[-1], v)): o = "(new or unchanged file)\n" + st_read(os.path.join(g[-1], v))["text"][:20000]
-        return {"out": o[:200000]}
-    if k == "commit":
-        if not v: raise Exception("Type a commit message")
-        r = subprocess.run(g + ["commit", "-m", v], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, creationflags=NW, env=st_env())
-        if r.returncode: raise Exception((r.stdout + r.stderr).strip()[-600:])
-        return {"out": r.stdout}
-    if k in ("switch", "newbranch"):
-        if not re.match(r"^[A-Za-z0-9_][\w./\-]*$", v): raise Exception("That is not a valid branch name")
-        return {"out": st_out(g + ["switch"] + (["-c"] if k == "newbranch" else []) + [v], 60)}
-    if k in ("pull", "push"): return st_start([g + ([k, "--progress"] if k == "pull" else ["push", "--progress", "-u", "origin", "HEAD"])], g[-1], "git")
-    raise Exception("Unknown git action")
-
-def st_pkg(b):
-    root, tool_, act, name = b.get("root") or "", b["tool"], b["act"], str(b.get("name", "")).strip()
-    if not os.path.isdir(root): raise Exception("Open a folder first")
-    if act in ("add", "remove") and not re.match(r"^@?[A-Za-z0-9][\w.\-/]*((==|@)[\w.\-]+)?$", name): raise Exception("Type one package name, for example requests or express@4")
-    if tool_ == "pip":
-        py = st_python(root)
-        if act == "venv": return st_start([[py, "-m", "venv", os.path.join(root, ".venv")]], root, "pkg")
-        c = {"add": [py, "-m", "pip", "install", name], "remove": [py, "-m", "pip", "uninstall", "-y", name], "list": [py, "-m", "pip", "list"], "restore": [py, "-m", "pip", "install", "-r", "requirements.txt"]}[act]
-    elif tool_ == "npm":
-        n = st_need("npm", "Node.js"); c = {"add": [n, "install", name], "remove": [n, "uninstall", name], "list": [n, "ls", "--depth=0"], "restore": [n, "install"]}[act]
-    elif tool_ == "dotnet":
-        d = st_need("dotnet", "The .NET SDK")
-        if act == "add" and "==" in name: raise Exception("For NuGet use name@version")
-        c = {"add": [d, "add", "package", name], "remove": [d, "remove", "package", name], "list": [d, "list", "package"], "restore": [d, "restore"]}[act]
-    elif tool_ == "cargo":
-        cg = st_need("cargo", "Rust"); c = {"add": [cg, "add", name], "remove": [cg, "remove", name], "list": [cg, "tree", "--depth", "1"], "restore": [cg, "fetch"]}[act]
-    else: raise Exception("Unknown package tool")
-    return st_start([c], root, "pkg")
-
-# --- static preview server for web projects: loopback only, secret path ---
-PREV = {"srv": None, "key": "", "root": ""}
-def st_preview(root, f):
-    from http.server import SimpleHTTPRequestHandler
-    root = os.path.abspath(root if os.path.isdir(root or "") and os.path.abspath(f).startswith(os.path.abspath(root) + os.sep) else os.path.dirname(f))
-    if not PREV["srv"]:
-        class P(SimpleHTTPRequestHandler):
-            def log_message(self, *a): pass
-            def list_directory(self, path): self.send_error(404)
-            def end_headers(self): self.send_header("Cache-Control", "no-store"); super().end_headers()
-            def send_head(self):
-                pre = "/" + PREV["key"] + "/"
-                if self.headers.get("Host", "").split(":")[0] != "127.0.0.1" or not self.path.startswith(pre): self.send_error(403); return None
-                self.directory, self.path = PREV["root"], self.path[len(pre) - 1:]
-                real = os.path.realpath(self.translate_path(self.path))
-                if not (real + os.sep).startswith(os.path.realpath(PREV["root"]) + os.sep) or "/.git" in self.path: self.send_error(403); return None
-                return super().send_head()
-        PREV["srv"] = ThreadingHTTPServer(("127.0.0.1", 0), P)
-        threading.Thread(target=PREV["srv"].serve_forever, daemon=True).start()
-    if root != PREV["root"]: PREV.update(root=root, key=secrets.token_urlsafe(16))
-    from urllib.parse import quote
-    return {"url": f"http://127.0.0.1:{PREV['srv'].server_port}/{PREV['key']}/{quote(os.path.relpath(f, root).replace(os.sep, '/'))}"}
-
-def st_openext(root, k):
-    if not os.path.isdir(root): raise Exception("Open a folder first")
-    if k == "vs":
-        dv = st_vsfile(r"Common7\IDE\devenv.exe")
-        if not dv: raise Exception("Visual Studio is not installed. You can install it from the Toolchains tab.")
-        p = st_find_project(root)
-        subprocess.Popen([dv, p if p.lower().endswith((".sln", ".slnx", "proj")) else root])
-    elif k == "vscode":
-        c = st_which("code")
-        if not c: raise Exception("VS Code is not installed")
-        subprocess.Popen([c, root], creationflags=NW)
-    elif k == "explorer": os.startfile(root)
-    return {}
-
-def studio(b):
-    op, root = b.get("op"), b.get("root") or ""
-    if op == "init":
-        c = st_cfg()
-        return {"root": c.get("root", "") if os.path.isdir(c.get("root", "")) else "", "recent": [r for r in c.get("recent", []) if os.path.isdir(r)],
-                "tpl": [[k, v[0]] for k, v in S_TPL.items()], "inst": [[k, v[0]] for k, v in S_INST.items()], "home": os.path.expanduser("~"), "sep": os.sep, "admin": admin()}
-    if op == "open":
-        p = os.path.abspath(os.path.expandvars(os.path.expanduser(b["path"].strip().strip('"'))))
-        if os.path.isfile(p): return {"root": os.path.dirname(p), "file": p}
-        if not os.path.isdir(p): raise Exception("Folder not found")
-        st_cfg(root=p, recent=([p] + [r for r in st_cfg().get("recent", []) if r != p])[:8])
-        return {"root": p, "project": os.path.basename(st_find_project(p))}
-    if op == "tree": return st_tree(b["path"])
-    if op == "files": return list(st_walk(root))
-    if op == "read": return st_read(b["path"])
-    if op == "save": return st_save(b)
-    if op in ("newfile", "newdir"):
-        p = st_child(b["parent"], b["name"])
-        if op == "newdir": os.mkdir(p)
-        else: open(p, "x").close()
-        return {"path": p}
-    if op == "rename":
-        n = st_child(os.path.dirname(b["path"]), b["name"]); os.rename(b["path"], n); return {"path": n}
-    if op == "delete":
-        trash(os.path.abspath(b["path"])); return {}
-    if op == "search": return st_search(root, b.get("q", ""), b.get("case"))
-    if op == "new":
-        r = st_new(b.get("parent", ""), b.get("name", ""), b.get("tpl")); return r
-    if op == "run":
-        f, action = b.get("file") or "", b.get("action", "run")
-        if action not in ("run", "build", "test", "clean"): raise Exception("Unknown action")
-        r = root if os.path.isdir(root) else os.path.dirname(f)
-        if not os.path.isdir(r): raise Exception("Open a file or a project folder first")
-        one = b.get("target") == "file"
-        if one:
-            if not os.path.isfile(f): raise Exception("Open a file first")
-            if f.lower().endswith(".cs") and st_find_project(os.path.dirname(f)).lower().endswith("proj"): one = False; r = os.path.dirname(f)
-        steps, cwd = st_plan(r, f, action, st_args(b.get("args")), b.get("config") or "Debug", not one)
-        return st_external(steps, cwd) if b.get("external") and action == "run" else st_start(steps, cwd, action)
-    if op == "poll": return st_poll(int(b.get("since", 0)))
-    if op == "stdin": return st_stdin(str(b.get("text", "")))
-    if op == "stop": return st_stop()
-    if op == "term": return st_term(b.get("cwd"), b.get("cmd", ""))
-    if op == "debug": return st_debug(b)
-    if op == "dbg": return st_dbgcmd(b)
-    if op == "git": return st_git(b)
-    if op == "pkg": return st_pkg(b)
-    if op == "tools": return st_detect()
-    if op == "install": return st_install(b.get("ids", []))
-    if op == "preview": return st_preview(root, b["file"])
-    if op == "openext": return st_openext(root, b.get("k"))
-    raise Exception("Unknown studio action")
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -2671,7 +2386,7 @@ class H(BaseHTTPRequestHandler):
             elif r == "dio": o = dio()
             elif r == "cb": o = cbset(b) if b else {"on": CB["on"], "h": CB["h"]}
             elif r == "plug": o = plug(b["name"], b.get("arg", "")) if b else plugins()
-            elif r == "settings": o = {**{k: v for k, v in settings(b or None).items() if k not in ("pwhash", "pwsalt")}, "lite": LITE, "offeff": sorted(off_mods())}
+            elif r == "settings": o = {**{k: v for k, v in settings(b or None).items() if k not in ("pwhash", "pwsalt")}, "lite": LITE, "offeff": sorted(off_mods()), "nativeNow": _WIN["native"]}
             elif r == "tell": tell(b["msg"]); o = {}
             elif r == "ntest": o = notify("Test message from your toolbox")
             elif r == "hist": o = histq(float(q("h", "1")))
@@ -2707,6 +2422,37 @@ class H(BaseHTTPRequestHandler):
                 if b["pw"]: sl = secrets.token_hex(16); sset({"pwsalt": sl, "pwhash": lock_hash(b["pw"], sl)})
                 else: sset({"pwsalt": "", "pwhash": ""})
                 LK["ok"] = True; o = {}
+            elif r == "fakeprocs": o = fakeprocs()
+            elif r == "hunt": o = hunt()
+            elif r == "pwset": o = pwset(b)
+            elif r == "checkfile": o = checkfile(b["path"], settings().get("vtkey"))
+            elif r == "quar": o = quar(b)
+            elif r == "shred": o = shred(b["path"])
+            elif r == "sandbox": o = sandbox(b["path"])
+            elif r == "dlscan": o = dlscan()
+            elif r == "extaudit": o = extaudit()
+            elif r == "outdated": o = outdated()
+            elif r == "recentfiles": o = recent_files()
+            elif r == "fwaudit": o = fwaudit()
+            elif r == "fwlog": o = fwlog(q("op"))
+            elif r == "eviltwin": o = eviltwin()
+            elif r == "upnp": o = upnp(b)
+            elif r == "dnsleak": o = dnsleak()
+            elif r == "blocklist": o = blocklist(b)
+            elif r == "lanrisk": o = lanrisk()
+            elif r == "plaintext": o = plaintext()
+            elif r == "canary": o = canary(b)
+            elif r == "privstate": o = privacy_state()
+            elif r == "tracescan": o = trace_scan()
+            elif r == "traceclean": o = trace_clean(b["ids"])
+            elif r == "cmset": o = cmset(b)
+            elif r == "scrub": o = scrub(b["path"])
+            elif r == "dest": o = destinations()
+            elif r == "vault": o = vault(b)
+            elif r == "xe": o = xevents(int(q("m", "1440")))
+            elif r == "xeset": o = xeset(b)
+            elif r == "xeaudit": o = auditpol()
+            elif r == "vsec": o = vsec(bool(b.get("send")), b.get("model"))
             elif r == "vplan": o = vplan(b)
             elif r == "vrun": o = vrun(b["a"], str(b.get("arg", "")))
             elif r == "vdoc": o = vdoc(b)
@@ -2732,7 +2478,6 @@ class H(BaseHTTPRequestHandler):
             elif r == "envset": o = envset(b["scope"], b["name"], b.get("value"))
             elif r == "apireq": o = apireq(b)
             elif r == "git": o = gitq(q("path"), q("k"))
-            elif r == "studio": o = studio(b)
             elif r == "tail": o = tail(q("path"))
             elif r == "games": o = games()
             elif r == "gamego": o = gamego(b["src"], b["id"])
@@ -2759,7 +2504,7 @@ class H(BaseHTTPRequestHandler):
             elif r == "native": o = native(q("k"))
             elif r == "rbin": o = rbin(b)
             elif r == "ram": o = ram()
-            elif r == "nt": o = nettool(q("k"), q("h"), q("x"), q("s"))
+            elif r == "nt": o = nettool(q("k"), q("h"))
             elif r == "rep": o = rep(q("k"))
             elif r == "chat": o = chat(b)
             elif r == "pkt": o = {"hex": hexdump(int(q("n")))}
@@ -2877,161 +2622,55 @@ pre,.mono,textarea{font:12.5px 'JetBrains Mono',Consolas,monospace}pre{margin:0;
 .pal{position:fixed;inset:0;background:rgba(0,0,0,.7);backdrop-filter:blur(6px);display:grid;place-items:start center;padding-top:15vh;z-index:90}.pal .card{width:min(420px,90vw);background:var(--bg-elevated)}
 .sw{width:26px;height:26px;border-radius:50%;padding:0;border:2px solid var(--border-subtle)}.sw:hover{transform:scale(1.12);background:inherit}
 @media(max-width:1250px){#xNet,.hl .sub{display:none}}@media(max-width:980px){#xCmdBtn{width:44px!important}#xCmdBtn span:not(.kbd){display:none}#xCmdBtn .kbd{display:none}.crumb{display:none}}@media(max-width:760px){#xSide:not(.off){position:absolute;z-index:40;height:calc(100% - 56px);top:56px}#xMain{padding:14px}}
-/* ===== visual polish layer ===== */
-:root{--r-lg:18px;--r-md:12px;--ease:cubic-bezier(.22,1,.36,1);--glow:0 0 0 3px rgba(var(--accent-rgb),.22)}
-::selection{background:rgba(var(--accent-rgb),.35)}
-body{letter-spacing:.005em;font-feature-settings:"cv11","ss01"}
-*{scrollbar-width:thin;scrollbar-color:rgba(148,163,184,.3) transparent}
-:focus-visible{outline:2px solid rgba(var(--accent-rgb),.8);outline-offset:2px}
-input:focus-visible,select:focus-visible,textarea:focus-visible{outline:0}
 
-/* header: soft accent hairline + depth */
-header{position:relative;box-shadow:0 8px 30px -14px rgba(0,0,0,.6)}
-header:after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:1px;background:linear-gradient(90deg,transparent,rgba(var(--accent-rgb),.55),transparent);opacity:.7;pointer-events:none}
-.logo{background:linear-gradient(135deg,rgba(var(--accent-rgb),1),#6366f1);box-shadow:0 8px 20px -6px rgba(var(--accent-rgb),.65),inset 0 1px 0 rgba(255,255,255,.35)}
-.pill{transition:border-color .15s,background .15s,transform .15s var(--ease)}.pill:hover{border-color:rgba(var(--accent-rgb),.4)}
-button.pill:active{transform:scale(.97)}
-.crumb{backdrop-filter:blur(6px)}
-
-/* sidebar */
-#xSide{box-shadow:inset -1px 0 0 rgba(255,255,255,.02),12px 0 40px -24px rgba(0,0,0,.6)}
-.sfw input{border-radius:12px;background:var(--ctl)}
-.home{border-radius:14px;background:linear-gradient(135deg,rgba(var(--accent-rgb),.22),rgba(99,102,241,.14));box-shadow:0 6px 18px -8px rgba(var(--accent-rgb),.5)}
-.nv{position:relative;transition:background .15s,color .15s,padding-left .2s var(--ease)}
-.nv:hover{padding-left:13px}
-.nv.on{background:linear-gradient(90deg,rgba(var(--accent-rgb),.2),rgba(var(--accent-rgb),.06))}
-.nv.on:before{content:"";position:absolute;left:0;top:20%;bottom:20%;width:3px;border-radius:3px;background:var(--accent-hex);box-shadow:0 0 10px rgba(var(--accent-rgb),.8)}
-.nv .ni{width:26px;height:26px;border-radius:8px;background:rgba(var(--cc),.12)}
-.sh{margin-top:14px}
-.ch{border-radius:10px}
-.cn{background:rgba(var(--accent-rgb),.1);color:var(--accent-hex)}
-
-/* top-level layout */
-#xMain{padding:24px 32px}
-.hd h2{font-size:19px;font-weight:700;letter-spacing:-.01em}
-.seg{border-radius:12px;padding:3px}.seg button{border:0;border-radius:9px;padding:5px 12px;transition:background .15s,color .15s}
-.seg button:hover{background:rgba(148,163,184,.1)}
-
-/* telemetry cards */
-.tcard{border-radius:var(--r-lg);padding:18px;position:relative;overflow:hidden;transition:transform .25s var(--ease),border-color .2s,box-shadow .25s}
-.tcard:before{content:"";position:absolute;right:-40px;top:-40px;width:140px;height:140px;border-radius:50%;background:radial-gradient(circle,rgba(var(--cc),.22),transparent 70%);pointer-events:none}
-.tcard:hover{box-shadow:0 18px 40px -16px rgba(var(--cc),.45),inset 0 1px 0 rgba(255,255,255,.1)}
-.vv b{font-size:28px;letter-spacing:-.02em}
-.pb,.macb,.bar{background:rgba(100,116,139,.2);box-shadow:inset 0 1px 2px rgba(0,0,0,.25)}
-.pb i{background:linear-gradient(90deg,rgba(var(--cc),.65),rgb(var(--cc)));box-shadow:0 0 12px rgba(var(--cc),.55)}
-.bar i{background:linear-gradient(90deg,rgba(var(--accent-rgb),.6),var(--accent-hex));box-shadow:0 0 10px rgba(var(--accent-rgb),.5)}
-.macb i{background:linear-gradient(90deg,rgba(var(--accent-rgb),.5),var(--accent-hex))}
-.mini{transition:background .15s,transform .15s}.mini:hover{background:rgba(var(--cc),.3)}
-
-/* dock + pills */
-.dock{border-radius:var(--r-lg);box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 8px 24px -14px rgba(0,0,0,.5)}
-.bs button{transition:transform .18s var(--ease),border-color .15s,box-shadow .18s,background .15s}
-.bs button:hover{transform:translateY(-2px);border-color:rgba(var(--accent-rgb),.45);box-shadow:0 8px 18px -10px rgba(var(--accent-rgb),.55)}
-.pills{scrollbar-width:none}.pills::-webkit-scrollbar{display:none}
-.pills button{border-radius:99px;padding:6px 14px;transition:background .15s,color .15s,border-color .15s,transform .15s var(--ease)}
-.pills button:hover{transform:translateY(-1px);border-color:rgba(var(--accent-rgb),.35)}
-.pills button.on{box-shadow:0 4px 14px -6px rgba(var(--accent-rgb),.6)}
-
-/* module cards */
-.sec h2{font-size:12px;text-transform:uppercase;letter-spacing:.09em;color:var(--text-secondary);font-weight:600;margin:28px 0 12px}
-.sec h2:after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--border-subtle),transparent)}
-.fcard{border-radius:var(--r-lg)}
-.ib{border-radius:13px;background:linear-gradient(145deg,rgba(var(--cc,var(--accent-rgb)),.2),rgba(var(--cc,var(--accent-rgb)),.06));box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}
-.fcard h3{letter-spacing:-.005em}
-.empty{border-radius:var(--r-lg);background:rgba(148,163,184,.04)}
-
-/* workbench header */
-.wbt{border-radius:var(--r-lg);padding:16px 18px;box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 10px 30px -18px rgba(0,0,0,.6);background:linear-gradient(135deg,rgba(var(--accent-rgb),.07),var(--bg-card) 55%)}
-.wbt h2{font-size:18px;font-weight:700;letter-spacing:-.01em}
-#xWbBody{animation:rise .35s var(--ease)}
-@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-
-/* controls */
-button,input,select,textarea{border-radius:var(--r-md);transition:border-color .15s,box-shadow .15s,background .15s,transform .12s,filter .15s}
-button{background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,0)),var(--ctl);font-weight:500}
-button:hover{border-color:rgba(var(--accent-rgb),.35)}
-input:hover,select:hover,textarea:hover{border-color:rgba(148,163,184,.28)}
-input:focus,select:focus,textarea:focus{border-color:rgba(var(--accent-rgb),.7);box-shadow:var(--glow);background:var(--ctl-h)}
-button.pri{background:linear-gradient(135deg,var(--accent-hex),rgba(var(--accent-rgb),.78));box-shadow:0 6px 18px -6px rgba(var(--accent-rgb),.7),inset 0 1px 0 rgba(255,255,255,.35)}
-button.pri:hover{transform:translateY(-1px);box-shadow:0 10px 22px -8px rgba(var(--accent-rgb),.85),inset 0 1px 0 rgba(255,255,255,.4)}
-button.pri:active{transform:translateY(0) scale(.98)}
-button:disabled{opacity:.5;cursor:not-allowed}
-input[type=checkbox]{width:16px;height:16px;padding:0;border-radius:5px;vertical-align:-3px}
-input[type=range]{accent-color:var(--accent-hex)}
-select{cursor:pointer}
-
-/* cards, tables, code */
-.card{border-radius:var(--r-lg);box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 6px 22px -14px rgba(0,0,0,.5)}
-label.card{transition:border-color .15s,background .15s,transform .18s var(--ease)}label.card:hover{border-color:rgba(var(--accent-rgb),.4);transform:translateY(-2px)}
-table{border-collapse:separate;border-spacing:0}
-th{font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;font-weight:600;padding:10px;backdrop-filter:blur(10px);border-bottom:1px solid rgba(var(--accent-rgb),.25)}
-td{transition:background .12s}
-tbody tr:nth-child(even) td{background:rgba(148,163,184,.035)}
-tbody tr:hover td{background:rgba(var(--accent-rgb),.08)}
-tr:last-child td{border-bottom:0}
-td button{padding:3px 10px;font-size:12px;border-radius:8px}
-pre{line-height:1.55}
-pre.sc,.card>pre.sc,#to,#jl,#o,#hx{background:rgba(2,6,15,.45);border:1px solid var(--border-subtle);border-radius:var(--r-md);padding:12px 14px;box-shadow:inset 0 2px 8px rgba(0,0,0,.25)}
-html.light-theme pre.sc,html.light-theme #to,html.light-theme #jl,html.light-theme #o,html.light-theme #hx{background:rgba(15,23,42,.05)}
-textarea{line-height:1.55}
-.row{transition:background .12s,padding-left .15s var(--ease)}.row:hover{padding-left:12px;background:rgba(var(--accent-rgb),.1)}
-.chip{font-weight:500}
-.kbd{box-shadow:0 1px 0 rgba(0,0,0,.35)}
-
-/* overlays */
-#xCmd,.pal{backdrop-filter:blur(10px) saturate(120%)}
-.cm{border-radius:20px;animation:pop .22s var(--ease);box-shadow:0 40px 100px -20px rgba(0,0,0,.7),0 0 0 1px rgba(var(--accent-rgb),.18)}
-.pal .card{animation:pop .22s var(--ease)}
-@keyframes pop{from{opacity:0;transform:translateY(10px) scale(.97)}to{opacity:1;transform:none}}
-.cr{transition:background .12s}
-.cr.on{box-shadow:inset 3px 0 0 var(--accent-hex)}
-.toast{border-radius:16px;border-left:3px solid var(--accent-hex);backdrop-filter:blur(14px)}
-
-@media (prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}
-@media(max-width:760px){#xMain{padding:14px}}
-
-/* network tools page */
-.ntc{margin-bottom:16px;display:flex;flex-direction:column;gap:16px}
-.ntr{display:flex;gap:12px;flex-wrap:wrap}.ntf{display:flex;flex-direction:column;gap:5px;flex:1;min-width:150px}.ntf label,.ntl{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;color:var(--text-secondary)}
-.ntf input,.ntf select{width:100%}
-.ntg{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.ntl{width:92px;flex:none}.ntb{display:flex;gap:8px;flex-wrap:wrap}
-.ntb button{display:flex;align-items:center;gap:7px;font-size:12.5px;padding:7px 13px}.ntb button .ico{width:15px;height:15px;opacity:.85}
-.ntb button.run{animation:pulse 1s infinite}@keyframes pulse{50%{opacity:.55}}
-.nth{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px}.nsp{font:12px 'JetBrains Mono',Consolas,monospace;color:var(--accent-hex)}
-@media(max-width:760px){.ntl{width:100%}}
-#cs{display:flex;flex-direction:column;height:calc(100vh - 210px);min-height:520px;border:1px solid var(--border-subtle);border-radius:14px;overflow:hidden;background:var(--bg-card)}
-#cs.full{position:fixed;inset:0;height:auto;z-index:60;border-radius:0;background:var(--bg-elevated)}
-#cs button{padding:4px 10px;font-size:12px;border-radius:8px}#cs button:disabled{opacity:.4;cursor:default}#cs input,#cs select{padding:4px 8px;font-size:12px}
-.csbar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--border-subtle)}.csbar i{width:1px;height:20px;background:var(--border-subtle)}.csbar label{font-size:12px;color:var(--text-secondary)}
-.csmain{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr);grid-template-rows:minmax(0,1fr);min-height:0}.csmain.dbg{grid-template-columns:220px minmax(0,1fr) 270px}
-.csside{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--border-subtle)}.csst{display:flex;flex-wrap:wrap;gap:2px;padding:4px;border-bottom:1px solid var(--border-subtle)}#cs .csst button,#cs .csbt button{border:0;background:none;color:var(--text-secondary);padding:3px 7px;font-size:11.5px}#cs .csst button.on,#cs .csbt button.on{color:var(--accent-hex);background:rgba(var(--accent-rgb),.14)}
-#csSide,#csDbg{flex:1;overflow:auto;min-height:0}#csDbg{border-left:1px solid var(--border-subtle)}
-.cspad{display:flex;flex-direction:column;gap:8px;padding:10px;font-size:12px}.csacts{display:flex;flex-wrap:wrap;gap:4px}#csSide>.csacts{padding:6px}
-.csroot{padding:4px 8px;font-size:11px;font-weight:700;text-transform:uppercase;cursor:pointer}.csf{padding:3px 8px;font-size:12.5px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.csf span{display:inline-block;width:13px;color:var(--text-secondary)}.csf:hover{background:rgba(148,163,184,.12)}.csf.on{color:var(--accent-hex)}.csf.sel{background:rgba(var(--accent-rgb),.16)}
-#csHits a,#csDbg a,.cswel a,.csq a{display:block;padding:4px 6px;border-radius:6px;cursor:pointer;font-size:12px;overflow:hidden}#csHits a:hover,#csDbg a:hover,#csDbg a.on,.cswel a:hover,.csq a:hover,.csq a.on,.cspr:hover{background:rgba(var(--accent-rgb),.14)}#csHits a span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-secondary)}
-.csg{display:flex;gap:6px;align-items:center}.csg code{color:#fbbf24;white-space:pre}.csg span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}.cslog{max-height:220px;overflow:auto;font-size:11px;color:var(--text-secondary)}
-.cstool{display:flex;flex-direction:column}.cstool small{color:var(--text-secondary);padding-left:22px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.csvars div{padding:3px 0;border-bottom:1px solid var(--border-subtle);word-break:break-all;font-size:11.5px}
-.cscenter{display:flex;flex-direction:column;min-width:0;min-height:0}#csTabs{display:flex;overflow-x:auto;min-height:31px;border-bottom:1px solid var(--border-subtle)}.cst{display:flex;gap:8px;align-items:center;padding:6px 10px;font-size:12px;cursor:pointer;white-space:nowrap;color:var(--text-secondary);border-right:1px solid var(--border-subtle)}.cst.on{color:var(--text-primary);box-shadow:inset 0 2px 0 var(--accent-hex);background:rgba(var(--accent-rgb),.08)}
-#csEd{flex:1;min-height:120px;position:relative}#csHost,#csWelcome{position:absolute;inset:0}#csWelcome{overflow:auto}.cswel{padding:28px;max-width:700px}
-#csHost{display:flex}#csGut{width:56px;overflow:hidden;padding:8px 0;text-align:right;font:12.5px/19px Consolas,monospace;color:var(--text-secondary);cursor:pointer;user-select:none;flex:none}#csGut div{padding-right:8px;position:relative;height:19px}#csGut div.b:before{content:"";position:absolute;left:6px;top:5px;width:10px;height:10px;border-radius:50%;background:#ef4444}#csGut div.h{background:rgba(251,191,36,.35);color:var(--text-primary)}#csGut div.e{color:#f87171;font-weight:700}#csGut div.w{color:#fbbf24;font-weight:700}
-#cs textarea#csTa{flex:1;min-width:0;resize:none;border:0;border-radius:0;box-shadow:none;padding:8px;font:13px/19px Consolas,monospace;tab-size:4;white-space:pre}
-.csbpg{background:#ef4444;border-radius:50%;width:11px!important;height:11px!important;margin:4px 0 0 4px}.csarrow{border-left:9px solid #fbbf24;border-top:6px solid transparent;border-bottom:6px solid transparent;width:0!important;height:0!important;margin:4px 0 0 5px}.csherem{background:rgba(251,191,36,.22)}
-.csbottom{height:38%;min-height:170px;display:flex;flex-direction:column;border-top:1px solid var(--border-subtle)}.csbt{display:flex;gap:4px;padding:4px 6px;border-bottom:1px solid var(--border-subtle)}.csbp{flex:1;overflow:auto;min-height:0;background:var(--bg)}.csbp pre{padding:8px 10px}.csbp iframe{width:100%;height:100%;border:0;background:#fff;display:block}.csbp .add{color:#34d399}.csbp .del{color:#f87171}
-.cspr{display:flex;gap:8px;padding:5px 10px;font-size:12px;cursor:pointer}.cspr span{flex:1}.cspr small{color:var(--text-secondary)}
-.csin{display:flex;gap:8px;align-items:center;padding:6px 8px;border-top:1px solid var(--border-subtle)}.csin input{flex:1}
-.csstat{display:flex;gap:14px;padding:3px 10px;font-size:11px;background:rgba(var(--accent-rgb),.16);white-space:nowrap;overflow:hidden}.csstat.run{background:rgba(251,146,60,.28)}
-.pal.csm{z-index:95}.csq{margin-top:8px}
-</style></head><body><header class="glass">
-<div class=hl><button id=xSbt class=ibtn title="Toggle sidebar"><i data-lucide="panel-left" class=ico>☰</i></button><div class=logo onclick="go('ov')"><i></i><i></i><i></i><i></i></div>
-<div style="min-width:0"><div style="display:flex;align-items:center;gap:8px"><span class=ttl onclick="go('ov')">Windows 11 Toolbox</span><span id=xCrumb class=crumb>Overview &amp; Health</span></div><div class=sub>Network, system &amp; file tools in one place</div></div></div>
+/* v11 look: shine, customisation hooks, window bar */
+:root{--r:16px;--blur:24px;--glow:.5;--shine:.07;--cardop:.72;--accent2:#818cf8;--card-rgb:17,25,42;--sbw:256px;--font:'Segoe UI Variable','Segoe UI',Inter,system-ui,sans-serif}
+html.midnight-theme{--card-rgb:10,14,23}html.slate-theme{--card-rgb:30,41,59}html.light-theme{--card-rgb:255,255,255}
+html:root,html.midnight-theme,html.slate-theme,html.light-theme{--bg-card:rgba(var(--card-rgb),var(--cardop))}
+body{font-family:var(--font)}
+#xBg{position:fixed;inset:-20px;z-index:-1;background-size:cover;background-position:center;pointer-events:none}
+#xBg.anim{background-size:300% 300%;animation:bgmove 32s ease infinite}@keyframes bgmove{0%,100%{background-position:0 50%}50%{background-position:100% 50%}}
+header{position:relative;background-image:linear-gradient(180deg,rgba(255,255,255,.05),transparent);padding-right:0}
+header:after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:1px;background:linear-gradient(90deg,transparent,rgba(var(--accent-rgb),calc(var(--glow)*.9)),transparent);pointer-events:none}
+.card,.tcard,.fcard,.dock,.wbt,.toast,.cm,.pal .card{border-radius:var(--r)}
+.card,.dock,.wbt,.fcard{background-image:linear-gradient(180deg,rgba(255,255,255,var(--shine)),transparent 45%);-webkit-backdrop-filter:blur(var(--blur)) saturate(135%);backdrop-filter:blur(var(--blur)) saturate(135%)}
+.tcard{-webkit-backdrop-filter:blur(var(--blur));backdrop-filter:blur(var(--blur))}
+.fcard:hover{box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 16px 32px -10px rgba(var(--accent-rgb),calc(var(--glow)*.55))}
+.tcard:hover{box-shadow:0 12px 30px -10px rgba(var(--cc),calc(var(--glow)*.6))}
+body.gbtn button.pri,body.gbtn button.pri:hover{background:linear-gradient(135deg,var(--accent-hex),var(--accent2))}body.gbtn button.pri{box-shadow:0 6px 18px -6px rgba(var(--accent-rgb),calc(var(--glow)*.9))}
+button{border-radius:calc(var(--r)*.65)}input,select,textarea{border-radius:calc(var(--r)*.6)}
+.hdr-compact header{height:44px}
+#xSide{width:var(--sbw)}#xSide.off{width:0}.sfw,#xNav,.sf{min-width:var(--sbw)}
+body.cs-solid .card,body.cs-solid .dock,body.cs-solid .wbt,body.cs-solid .fcard{background-color:var(--bg-elevated);background-image:none;-webkit-backdrop-filter:none;backdrop-filter:none}
+body.cs-outline .card,body.cs-outline .dock,body.cs-outline .wbt,body.cs-outline .fcard,body.cs-outline .tcard{background:transparent;box-shadow:none;border-color:rgba(var(--accent-rgb),.35);-webkit-backdrop-filter:none;backdrop-filter:none}
+body.no-anim *,body.no-anim *:before,body.no-anim *:after{transition:none!important;animation:none!important}
+#xHome.hide-tel .tg,#xHome.hide-dock .dock,#xHome.hide-pills .pills{display:none}
+.logo:not(.wl){display:grid;place-items:center;padding:0;overflow:hidden}.logo.w10{gap:3px}.logo.w10 i{border-radius:0}
+.dragfill{flex:1;align-self:stretch;min-width:24px}
+.wc{display:flex;align-items:stretch;align-self:stretch;margin-left:6px}
+.wcb{width:46px;height:100%;padding:0;border:0;border-radius:0!important;background:transparent;color:var(--text-secondary);display:grid;place-items:center;transition:background .15s,color .15s}
+.wcb svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.2;stroke-linecap:round;stroke-linejoin:round}
+.wcb:hover{background:rgba(148,163,184,.2);color:var(--text-primary)}.wcb.x:hover{background:#e81123;color:#fff}.wcb.on{color:var(--accent-hex)}.wcb.on svg{fill:rgba(var(--accent-rgb),.3)}
+.lgp{display:flex;flex-wrap:wrap;gap:6px}.lgp button{width:34px;height:34px;padding:0;display:grid;place-items:center}.lgp button.on{border-color:var(--accent-hex);background:rgba(var(--accent-rgb),.18)}
+.sec-mini{font-size:11px;color:var(--text-secondary);margin:10px 0 2px;text-transform:uppercase;letter-spacing:.07em}
+</style></head><body><div id=xBg></div><header class="glass">
+<div class=hl><button id=xSbt class=ibtn title="Toggle sidebar"><i data-lucide="panel-left" class=ico>☰</i></button><div id=xLogo class=logo onclick="go('ov')"></div>
+<div class=pywebview-drag-region style="min-width:0"><div style="display:flex;align-items:center;gap:8px"><span id=xTitle class=ttl onclick="go('ov')">Windows 11 Toolbox</span><span id=xCrumb class=crumb>Overview &amp; Health</span></div><div id=xSub class=sub>Network, system &amp; file tools in one place</div></div></div>
+<div id=xDrag class="pywebview-drag-region dragfill"></div>
 <div class=hr>
 <span class=chip id=nd style="display:none;cursor:pointer;background:rgba(245,158,11,.15);color:#fbbf24;border-color:rgba(245,158,11,.4)" onclick="go('nw')"></span>
 <span class=chip id=al style="display:none;background:rgba(239,68,68,.15);color:#fca5a5;border-color:rgba(239,68,68,.4)"></span>
 <div class="pill mono" id=xNet title="Live network throughput"><span style=color:#22d3ee>&darr; <b id=xDn>0 KB/s</b></span><span style=opacity:.4>|</span><span style=color:#818cf8>&uarr; <b id=xUp>0 KB/s</b></span></div>
-<button id=xCmdBtn class=pill style="width:230px;justify-content:space-between;color:var(--text-secondary)"><span style="display:flex;gap:8px;align-items:center"><i data-lucide="search" class=ico>🔍</i><span>Command palette...</span></span><span class=kbd>Ctrl K</span></button>
+<button id=xCmdBtn class=pill style="width:210px;justify-content:space-between;color:var(--text-secondary)"><span style="display:flex;gap:8px;align-items:center"><i data-lucide="search" class=ico>🔍</i><span>Command palette...</span></span><span class=kbd>Ctrl K</span></button>
 <div class="pill ok" id=xAdm title="Whether the toolbox runs with administrator rights"><span class=dot></span><span id=xAdmT>...</span></div>
 <button id=xThemeB class=pill title="Cycle theme"><span id=xThemeI></span><span id=xThemeL>Mica Dark</span></button>
-<button class=ibtn onclick="go('st')" title="Settings"><i data-lucide="settings" class=ico>⚙</i></button></div></header>
+<button class=ibtn onclick="go('st')" title="Settings"><i data-lucide="settings" class=ico>⚙</i></button></div>
+<div class=wc id=xWc>
+<button id=xWcPin class="wcb frame" title="Keep on top"><svg viewBox="0 0 12 12"><path d="M7.6 1.4l3 3-1.6 1-1 2.6-1.1-1.1-2.3 2.3-.8-.8 2.3-2.3-1.1-1.1 2.6-1z"/></svg></button>
+<button id=xWcFs class=wcb title="Full screen"><svg viewBox="0 0 12 12"><path d="M1.5 4.5v-3h3M10.5 4.5v-3h-3M1.5 7.5v3h3M10.5 7.5v3h-3"/></svg></button>
+<button id=xWcMin class="wcb frame" title="Minimize"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
+<button id=xWcMax class="wcb frame" title="Maximize"><svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1.2"/></svg></button>
+<button id=xWcX class="wcb x frame" title="Close"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button></div></header>
 <div class=shell>
 <aside id=xSide><div class=sfw><input id=xFilter placeholder="Filter modules...  ( / )"><button id=xFilterX class=x>&#10005;</button></div><nav id=xNav></nav><div class=sf><span id=xCount></span><span class=mono id=xBuild></span></div></aside>
 <main id=xMain><div class=wrap>
@@ -3095,20 +2734,8 @@ function maint(el){el.innerHTML=`<div class=tb><button onclick="api('maint',{key
 function rm(el){el.innerHTML=`<div class=tb><button class=pri id=b>End selected</button><button id=r>Refresh</button><span style=color:var(--m)>Your own apps only, biggest first. System processes are protected. Nothing is pre-selected.</span></div><div class="card sc"><table><tbody id=t></tbody></table></div>`;
 const f=async()=>{$("t").innerHTML=(await api("ram")).map(p=>`<tr><td><input type=checkbox class=rk value=${p[0]}><td>${E(p[1])}<td>${p[0]}<td>${B(p[2])}`).join("")};
 $("r").onclick=f;$("b").onclick=async()=>{const ids=[...document.querySelectorAll(".rk:checked")].map(x=>x.value);if(ids.length&&confirm("End "+ids.length+" processes? Unsaved work in them will be lost.")){for(const p of ids)await api("kill",{pid:p}).catch(()=>0);f()}};f()}
-const NTH=[];
-function nt(el){const G=[["Reachability",[["ping","Ping","activity"],["latency","Latency & jitter","gauge"],["trace","Traceroute","route"],["mtu","MTU finder","ruler"],["http","Website check","globe"]]],["DNS",[["dns","Lookup","search"],["dnsrec","Record lookup","list"],["rdns","Reverse DNS","undo-2"],["dnsbench","DNS speed test","timer"]]],["This network",[["speedfull","Speed test","gauge","pri"],["ports","Port scan (LAN)","scan"],["port","Who uses port","plug"],["myinfo","My network info","info"]]]];
-el.innerHTML=`<div class="card ntc"><div class=ntr><div class=ntf style="flex:2"><label>Host, address or website</label><input id=h value=google.com list=hl spellcheck=false autocomplete=off><datalist id=hl>${NTH.map(x=>`<option value="${E(x)}">`).join("")}</datalist></div><div class=ntf><label>Ports (port scan)</label><input id=px placeholder="22,80,443 or 8000-8100"></div><div class=ntf style="flex:.7"><label>DNS record</label><select id=dt>${["A","AAAA","MX","TXT","NS","CNAME","SOA","SRV","CAA","PTR","ANY"].map(t=>`<option>${t}</option>`).join("")}</select></div><div class=ntf><label>DNS server (optional)</label><input id=ds2 placeholder="1.1.1.1" spellcheck=false></div></div>
-${G.map(g=>`<div class=ntg><span class=ntl>${g[0]}</span><div class=ntb>${g[1].map(b=>`<button data-k=${b[0]} class="${b[3]||""}"><i data-lucide="${b[2]}" class=ico></i>${b[1]}</button>`).join("")}</div></div>`).join("")}</div>
-<div class=card><div class=nth><span id=ns class=sub>Pick a tool above. Press Enter in the host box to ping.</span><span class=nsp id=nsp></span></div><pre id=o class=sc style=height:50vh></pre></div>`;
-const btns=[...el.querySelectorAll(".ntb button")];let busy=0;
-const run=async b=>{if(busy)return;const k=b.dataset.k,h=$("h").value.trim();busy=1;btns.forEach(x=>x.disabled=true);b.classList.add("run");
-if(k!="http")h=h.replace(/^[a-z]+:\/\//i,"").split("/")[0];const t0=performance.now(),tm=setInterval(()=>{$("nsp").textContent=((performance.now()-t0)/1000).toFixed(0)+" s"},500);$("o").textContent="Running "+b.textContent+"...";$("ns").textContent=b.textContent+(["speedfull","myinfo","dnsbench"].includes(k)?"":"  -  "+h);
-try{if(h&&!NTH.includes(h)){NTH.unshift(h);NTH.splice(8)}
-let r;if(k=="port")r=await api("port?p="+(parseInt(h)||0));else r=await api("nt?k="+k+"&h="+encodeURIComponent(h)+"&x="+encodeURIComponent(k=="dnsrec"?$("dt").value:$("px").value)+"&s="+encodeURIComponent($("ds2").value.trim()));
-$("o").textContent=typeof r=="string"?r:JSON.stringify(r,null,2);$("ns").textContent+="  -  done in "+((performance.now()-t0)/1000).toFixed(1)+" s"}
-catch(e){$("o").textContent="Failed: "+(e&&e.message||e)}
-finally{clearInterval(tm);$("nsp").textContent="";busy=0;btns.forEach(x=>x.disabled=false);b.classList.remove("run")}};
-btns.forEach(b=>b.onclick=()=>run(b));$("h").onkeydown=e=>{if(e.key=="Enter")run(btns[0])};icons()}
+function nt(el){el.innerHTML=`<div class=tb><input id=h value=google.com style=flex:1><button id=n1>Ping</button><button id=n2>Traceroute</button><button id=n3>DNS</button><button id=n4>Port scan (LAN only)</button><button id=n6>Who uses port</button><button class=pri id=n5>Speed test</button></div><div class=card><pre id=o class=sc style=height:60vh></pre></div>`;
+[["n1","ping"],["n2","trace"],["n3","dns"],["n4","ports"],["n5","speed"]].map(([i,k])=>$(i).onclick=async()=>{$("o").textContent="Running...";$("o").textContent=await api("nt?k="+k+"&h="+encodeURIComponent($("h").value))});$("n6").onclick=async()=>{$("o").textContent=await api("port?p="+(parseInt($("h").value)||0))}}
 const RP=[["startup","Startup apps"],["startset","Startup settings"],["services","Services"],["events","Errors (48 h)"],["drivers","Drivers"],["battery","Battery report"],["tempscan","Scan temp files"],["tempclean","Clean temp files"]];
 function rp(el){el.innerHTML=`<div class=tb>${RP.map(r=>`<button data-k=${r[0]}>${r[1]}</button>`).join("")}</div><div class=card><pre id=o class=sc style=height:62vh></pre></div>`;
 el.querySelectorAll("button").forEach(b=>b.onclick=async()=>{if(b.dataset.k=="tempclean"&&!confirm("Delete files in your Temp folder?"))return;$("o").textContent="Running...";$("o").textContent=await api("rep?k="+b.dataset.k)})}
@@ -3210,17 +2837,41 @@ let L=[];const f=async op=>{const r=op?await api("cb",{op}):await api("cb");L=r.
 window.CP=i=>api("cb",{op:"copy",text:L[i]});$("c").onclick=()=>f("clear");f();const i=setInterval(()=>f(),3000);return()=>clearInterval(i)}
 function pg(el){el.innerHTML=`<div class=tb><input id=a placeholder="Input for the plugin" style=flex:1></div><div id=l class=grid></div><div class=card><pre id=o></pre></div><div style="color:var(--m);margin-top:10px">Drop a .py file with a run(arg) function into the plugins folder next to the toolbox. A sample is created for you.</div>`;
 api("plug").then(r=>{$("l").innerHTML=r.map(n=>`<div class=card><b>${E(n)}</b><div class=tb style="margin:10px 0 0"><button class=pri data-n="${E(n)}">Run</button></div></div>`).join("");el.querySelectorAll("[data-n]").forEach(b=>b.onclick=async()=>{$("o").textContent=await api("plug",{name:b.dataset.n,arg:$("a").value})})})}
-function st(el){const mc=CATS.map(c=>`<div style="margin:8px 0 2px;color:var(--m);font-size:11px">${c.t}</div>`+c.ks.map(k=>`<label style="display:inline-flex;gap:6px;margin:2px 12px 2px 0;font-size:12px"><input type=checkbox class=mk value=${k} ${OFFM.has(k)?"":"checked"} ${window.LITEF?"disabled":""}> ${E(V[k].t)}</label>`).join("")).join(""),th=THEMES.map((t,i)=>`<button data-th=${i}>${t[0]}</button>`).join(""),sw=Object.entries(ACCENTS).map(([k,a])=>`<button class=sw data-ac="${a[1]}" title="${a[0]}" style="background:${a[1]}"></button>`).join("");
-el.innerHTML=`<div class=grid style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr))"><div class=card><b>Appearance</b><div class=tb style="margin:12px 0 6px">${th}</div><div class=tb><span>Accent</span>${sw}<input id=ac type=color value="${LS("acc","#38bdf8")}" style="padding:0;width:36px;height:30px"></div><div class=tb><span>Card size</span><button data-dn=comfortable>Comfortable</button><button data-dn=compact>Compact</button></div><div class=tb><span>UI scale</span><input id=zm type=range min=85 max=130 value=${LS("zm",100)} style=width:140px><label><input type=checkbox id=hcx ${LS("hc",0)?"checked":""}> High contrast</label></div></div>
-<div class=card><b>Discord alerts</b><div style="color:var(--m);margin:8px 0">Messages for new devices, new servers, crashes, new files and a hot GPU.</div><input id=wh class=mono placeholder="https://discord.com/api/webhooks/..." style=width:100%><div class=tb style="margin:10px 0 0"><button class=pri id=sv2>Save</button><button id=ts>Send test</button></div></div>
+function st(el){const L=look(),row=(t,x)=>`<div class=tb style="margin:6px 0"><span style="width:118px;color:var(--m);font-size:12px">${t}</span>${x}</div>`,
+rg=(k,mn,mx,sp)=>`<input type=range data-lk=${k} min=${mn} max=${mx} step=${sp} value=${L[k]} style=flex:1>`,
+sl=(k,o)=>`<select data-lk=${k}>${o.map(([v,t])=>`<option value="${v}" ${L[k]==v?"selected":""}>${t}`).join("")}</select>`,ck=(k,t)=>`<label style="display:inline-flex;gap:6px;margin-right:12px"><input type=checkbox data-lk=${k} ${L[k]?"checked":""}> ${t}</label>`,
+lg=L.logo,mc=CATS.map(c=>`<div class=sec-mini>${c.t}</div>`+c.ks.map(k=>`<label style="display:inline-flex;gap:6px;margin:2px 12px 2px 0;font-size:12px"><input type=checkbox class=mk value=${k} ${OFFM.has(k)?"":"checked"} ${window.LITEF?"disabled":""}> ${E(V[k].t)}</label>`).join("")).join(""),
+th=THEMES.map((t,i)=>`<button data-th=${i}>${t[0]}</button>`).join(""),sw=Object.entries(ACCENTS).map(([k,a])=>`<button class=sw data-ac="${a[1]}" title="${a[0]}" style="background:${a[1]}"></button>`).join(""),
+bgs=[["none","Theme"],["aurora","Aurora"],["sunset","Sunset"],["ocean","Ocean"],["forest","Forest"],["violet","Violet"],["mono","Mono"]].map(([k,t])=>`<button data-bg=${k} class="${L.bg==k?"pri":""}">${t}</button>`).join(""),
+lk=[["win11","Windows 11"],["win10","Windows 10"],["icon","Icon"],["emoji","Emoji / text"],["image","My image"],["none","None"]].map(([k,t])=>`<button data-lg=kind data-v=${k} class="${lg.kind==k?"pri":""}">${t}</button>`).join(""),
+ic=LOGO_ICONS.map(([n,e])=>`<button data-lg=icon data-v=${n} class="${lg.icon==n&&lg.kind=="icon"?"on":""}" title=${n}>${ico(n,e)}</button>`).join(""),
+dk=DOCK.map((d,i)=>`<label style="display:inline-flex;gap:6px;margin-right:12px"><input type=checkbox data-dk=${i} ${L.dock.includes(i)?"checked":""}> ${d[0]}</label>`).join("");
+el.innerHTML=`<div class=grid style="grid-template-columns:repeat(auto-fit,minmax(380px,1fr))">
+<div class=card><b>Theme &amp; colors</b><div class=tb style="margin:12px 0 6px">${th}</div>${row("Accent",sw+`<input id=ac type=color value="${LS("acc","#38bdf8")}" style="padding:0;width:36px;height:30px">`)}${row("Second color",`<input id=ac2 type=color value="${L.acc2||"#818cf8"}" style="padding:0;width:36px;height:30px"><button id=ac2r>Auto</button>`)}${row("Buttons",ck("grad","Gradient buttons"))}${row("Text &amp; font",sl("font",[["seg","Segoe UI"],["inter","Inter"],["sys","System"],["mono","Monospace"],["serif","Serif"]]))}${row("UI scale",`<input id=zm type=range min=85 max=130 value=${LS("zm",100)} style=flex:1><label><input type=checkbox id=hcx ${LS("hc",0)?"checked":""}> High contrast</label>`)}</div>
+<div class=card><b>Background</b><div class=tb style="margin:12px 0 6px">${bgs}</div>${row("Your image",`<button id=bgu>Choose image...</button><button id=bgr>Remove</button>`)}${row("Dim image",rg("bgdim",0,.85,.05))}${row("Blur image",rg("bgblur",0,24,1))}${row("Animation",ck("anim","Animated colors and effects"))}</div>
+<div class=card><b>Shape &amp; effects</b>${row("Corners",rg("radius",4,28,1))}${row("Glass blur",rg("blur",0,40,1))}${row("Glow",rg("glow",0,1,.05))}${row("Shine",rg("shine",0,.2,.01))}${row("Card opacity",rg("cardop",.3,1,.02))}${row("Card style",sl("cards",[["glass","Glass"],["solid","Solid"],["outline","Outline"]]))}</div>
+<div class=card><b>Layout &amp; dashboard</b>${row("Card size",sl("den",[["comfortable","Comfortable"],["compact","Compact"]]))}${row("Header",sl("hdr",[["normal","Normal"],["compact","Compact"]]))}${row("Sidebar width",rg("sbw",200,340,4))}${row("Dashboard",ck("tel","Live cards")+ck("dockOn","Quick actions")+ck("pills","Category pills"))}<div class=sec-mini>Quick actions to show</div><div>${dk}</div></div>
+<div class=card><b>Logo &amp; name</b><div class=tb style="margin:12px 0 6px">${lk}</div><div class=lgp>${ic}</div>${row("Emoji / text",`<input data-lg=emoji data-t=text value="${E(lg.emoji)}" maxlength=3 style=width:70px>`)}${row("Image",`<button id=lgu>Choose image...</button>`)}${row("Background",`<select data-lg=bg><option value=accent ${lg.bg=="accent"?"selected":""}>Accent gradient<option value=solid ${lg.bg=="solid"?"selected":""}>Solid color<option value=none ${lg.bg=="none"?"selected":""}>Transparent</select><input data-lg=color type=color value="${lg.color}" style="padding:0;width:36px;height:30px">`)}${row("Shape",`<select data-lg=shape><option value=round ${lg.shape=="round"?"selected":""}>Rounded<option value=circle ${lg.shape=="circle"?"selected":""}>Circle<option value=square ${lg.shape=="square"?"selected":""}>Square</select>`)}${row("Size",`<input type=range data-lg=size min=24 max=48 value=${lg.size} style=flex:1>`)}${row("App name",`<input data-lk=title data-t=text value="${E(L.title)}" style=flex:1>`)}${row("Tagline",`<input data-lk=sub data-t=text value="${E(L.sub)}" style=flex:1>`)}<div style="color:var(--m);font-size:11px;margin-top:6px">The logo shows inside the app. For the program's file icon, put a <b>toolbox.ico</b> next to the build script before building.</div></div>
+<div class=card><b>Window</b><div style="color:var(--m);margin:8px 0">This app draws its own title bar with minimize, maximize, full screen, keep-on-top and close. If dragging or resizing misbehaves on your PC, switch to the normal Windows title bar.</div>${row("Title bar",`<label><input type=checkbox id=nat> Use the normal Windows title bar (restart to apply)</label>`)}<div class=sub>Currently: ${window.__NATIVE?"normal Windows title bar":WIN()?"custom title bar":"browser window (no window buttons)"}</div></div>
+<div class=card><b>Keys &amp; alerts</b><div style="color:var(--m);margin:8px 0">Discord webhook for alerts, and a free VirusTotal API key for file lookups (only a file's hash is sent).</div><input id=wh class=mono placeholder="https://discord.com/api/webhooks/..." style=width:100%><input id=vtk class=mono placeholder="VirusTotal API key (optional)" style="width:100%;margin-top:8px"><div class=tb style="margin:10px 0 0"><button class=pri id=sv2>Save</button><button id=ts>Send Discord test</button></div></div>
 <div class=card><b>Password lock</b><div style="color:var(--m);margin:8px 0">Asks for a password each time the toolbox starts. Leave empty and press Set to remove it.</div><div class=tb><input id=pwd type=password placeholder="New password" style=flex:1><button class=pri id=pws>Set</button></div></div>
-<div class=card><b>Modules</b><div style="color:var(--m);margin:6px 0 8px">${window.LITEF?"Lite edition: the riskier tools are locked off.":"Untick a tool to hide it and block its actions."}</div><div class=tb style="margin:8px 0"><button id=lt>Apply Lite preset</button><button id=ll>Show all tools</button></div>${mc}</div><div class=card><b>Backup &amp; help</b><div class=tb style="margin:10px 0"><button id=ex>Export settings</button><button id=im>Import settings</button><button id=lg>Show error log</button></div><div style=color:var(--m)>Shortcuts: Ctrl+K command palette, / filter, Esc close. Click a star to pin a tool. Command line: toolbox.exe run dns (also temp, trim, fim, netq...).</div></div></div><div class=card style="margin-top:16px"><pre id=lo>Error log appears here.</pre></div>`;
-el.querySelectorAll("[data-th]").forEach(b=>b.onclick=()=>setTheme(+b.dataset.th));
-el.querySelectorAll("[data-ac]").forEach(b=>b.onclick=()=>{applyAccent(b.dataset.ac);$("ac").value=b.dataset.ac;api("settings",{accent:b.dataset.ac})});
-$("ac").oninput=()=>applyAccent($("ac").value);el.querySelectorAll("[data-dn]").forEach(b=>b.onclick=()=>{den=b.dataset.dn;SVL("den",den);toast("Card size: "+den)});
+<div class=card><b>Modules</b><div style="color:var(--m);margin:6px 0 8px">${window.LITEF?"Lite edition: the riskier tools are locked off.":"Untick a tool to hide it and block its actions."}</div><div class=tb style="margin:8px 0"><button id=lt>Apply Lite preset</button><button id=ll>Show all tools</button></div>${mc}</div>
+<div class=card><b>Backup, reset &amp; help</b><div class=tb style="margin:10px 0"><button id=ex>Export settings</button><button id=im>Import settings</button><button id=rsa>Reset appearance</button><button id=lg2>Show error log</button></div><div style=color:var(--m)>Shortcuts: Ctrl+K command palette, / filter, Esc close. Click a star to pin a tool. Command line: toolbox.exe run dns (also temp, trim, fim, netq...).</div></div></div><div class=card style="margin-top:16px"><pre id=lo>Error log appears here.</pre></div>`;
+el.querySelectorAll("[data-lk]").forEach(c=>{const f=()=>setLook({[c.dataset.lk]:c.type=="checkbox"?c.checked:(c.type=="range"||c.type=="number")?+c.value:c.value});c.oninput=f;c.onchange=f});
+el.querySelectorAll("[data-lg]").forEach(c=>{const k=c.dataset.lg;if(c.tagName=="BUTTON"){c.onclick=()=>{setLook({logo:k=="icon"?{kind:"icon",icon:c.dataset.v}:{[k]:c.dataset.v}});go("st")}}else{const f=()=>setLook({logo:{[k]:c.type=="range"?+c.value:c.value}});c.oninput=f;c.onchange=f}});
+el.querySelectorAll("[data-dk]").forEach(c=>c.onchange=()=>setLook({dock:[...el.querySelectorAll("[data-dk]:checked")].map(x=>+x.dataset.dk)}));
+el.querySelectorAll("[data-bg]").forEach(b=>b.onclick=()=>{setLook({bg:b.dataset.bg});go("st")});
+el.querySelectorAll("[data-th]").forEach(b=>b.onclick=()=>setTheme(+b.dataset.th));el.querySelectorAll("[data-ac]").forEach(b=>b.onclick=()=>{applyAccent(b.dataset.ac);$("ac").value=b.dataset.ac;api("settings",{accent:b.dataset.ac})});
+$("ac").oninput=()=>applyAccent($("ac").value);$("ac2").oninput=()=>setLook({acc2:$("ac2").value});$("ac2r").onclick=()=>setLook({acc2:""});
 $("zm").oninput=()=>{SVL("zm",+$("zm").value);document.body.style.zoom=$("zm").value/100};$("hcx").onchange=()=>{SVL("hc",$("hcx").checked?1:0);document.body.classList.toggle("hc",$("hcx").checked)};
-api("settings").then(s=>{$("wh").value=s.webhook||""});$("sv2").onclick=async()=>{await api("settings",{webhook:$("wh").value});toast("Saved")};$("ts").onclick=async()=>toast(await api("ntest"));
-$("pws").onclick=async()=>{await api("setpw",{pw:$("pwd").value});$("pwd").value="";toast("Password lock updated")};$("lg").onclick=async()=>{$("lo").textContent=await api("log")};
+const pick=(cb)=>{const i=document.createElement("input");i.type="file";i.accept="image/*";i.onchange=()=>{const f=i.files[0];if(!f)return;const r=new FileReader();r.onload=()=>cb(r.result);r.readAsDataURL(f)};i.click()};
+const shrink=(src,w,h,cover,q,cb)=>{const im=new Image();im.onload=()=>{const c=document.createElement("canvas");let tw=w,th=h;if(!cover){const k=Math.min(1,w/im.width);tw=Math.round(im.width*k);th=Math.round(im.height*k)}c.width=tw;c.height=th;const x=c.getContext("2d");if(cover){const k=Math.max(tw/im.width,th/im.height);x.drawImage(im,(tw-im.width*k)/2,(th-im.height*k)/2,im.width*k,im.height*k)}else x.drawImage(im,0,0,tw,th);cb(c.toDataURL(cover?"image/png":"image/jpeg",q))};im.src=src};
+$("bgu").onclick=()=>pick(d=>shrink(d,1920,1080,false,.8,u=>{setLook({bg:"image",bgimg:u});go("st")}));$("bgr").onclick=()=>{setLook({bg:"none",bgimg:""});go("st")};
+$("lgu").onclick=()=>pick(d=>shrink(d,128,128,true,1,u=>{setLook({logo:{kind:"image",img:u}});go("st")}));
+$("nat").checked=!!window.__NATIVE;$("nat").onchange=async()=>{await api("settings",{native:$("nat").checked});toast("Saved","Restart the toolbox to apply")};
+api("settings").then(s=>{$("wh").value=s.webhook||"";$("vtk").value=s.vtkey||""});$("sv2").onclick=async()=>{await api("settings",{webhook:$("wh").value,vtkey:$("vtk").value});toast("Saved")};$("ts").onclick=async()=>toast(await api("ntest"));
+$("pws").onclick=async()=>{await api("setpw",{pw:$("pwd").value});$("pwd").value="";toast("Password lock updated")};$("lg2").onclick=async()=>{$("lo").textContent=await api("log")};
+$("rsa").onclick=()=>{if(confirm("Reset theme, colors, effects, layout and logo to the defaults?")){["look","acc","theme","zm","hc"].forEach(k=>localStorage.removeItem(k));location.reload()}};
 $("ex").onclick=async()=>{const d={ls:{...localStorage},st:await api("settings")},a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(d,null,1)]));a.download="toolbox-settings.json";a.click()};
 $("im").onclick=()=>{const i=document.createElement("input");i.type="file";i.onchange=async()=>{const d=JSON.parse(await i.files[0].text());Object.entries(d.ls||{}).forEach(([k,v])=>localStorage[k]=v);await api("settings",d.st||{});location.reload()};i.click()};
 const setOff=async a=>{await api("settings",{off:a});OFFM=new Set(a);renderSide();toast("Modules updated")};el.querySelectorAll(".mk").forEach(c=>c.onchange=()=>setOff([...el.querySelectorAll(".mk:not(:checked)")].map(x=>x.value)));$("lt").onclick=async()=>{await setOff(LITE_OFF);go("st")};$("ll").onclick=async()=>{await setOff([]);go("st")}}
@@ -3362,176 +3013,68 @@ const H1=[],H2=[],H3=[];const f=async()=>{const s=await api("stats"),g=await api
 $("s1").onclick=()=>api("stress",{op:"cpu",secs:+$("sd").value});$("s2").onclick=()=>api("stress",{op:"ram",secs:+$("sd").value,mb:+$("smb").value});$("sp2").onclick=()=>api("stress",{op:"stop"});f();const i=setInterval(()=>f().catch(()=>0),1500);return()=>clearInterval(i)}
 function om(el){el.innerHTML=`<div class=tb><input id=mn placeholder="Model name, e.g. llama3.2:3b" class=mono style=flex:1><button class=pri id=pl>Download</button><button id=rmv>Delete</button><button id=us>Use for Vision chat</button><button id=r>Refresh</button></div><div class=card><pre id=o>Loading...</pre></div><div class=card style="margin-top:14px"><pre id=jl class=sc style=height:120px></pre></div>`;
 const f=async()=>{$("o").textContent=await api("ollama",{op:"list"})};$("r").onclick=f;$("pl").onclick=()=>api("ollama",{op:"pull",name:$("mn").value});$("rmv").onclick=async()=>{if(confirm("Delete "+$("mn").value+"?")){toast(await api("ollama",{op:"rm",name:$("mn").value}));f()}};$("us").onclick=()=>{SVL("mdl",$("mn").value);toast("Vision chat will use "+$("mn").value)};f();const t=setInterval(()=>api("job").then(j=>{if(!j.run)f()}).catch(()=>0),8000),c=jl();return()=>{clearInterval(t);c()}}
-/* ================= v11 Code Studio ================= */
-const STU={ready:false,root:"",tabs:[],cur:-1,kids:{},open:new Set(),sel:null,side:"files",bottom:"output",out:"",next:0,id:0,run:false,probs:[],saveProbs:{},bps:null,dmode:null,dbg:null,dseq:-1,rseq:0,dlog:[],info:null,preview:"",hist:[],tcwd:"",full:false,q:"",hits:[],git:null,tools:null,done:0,target:"file",config:"Debug",args:"",ext:false};
-const S=(op,o={})=>api("studio",{op,root:STU.root,...o});
-const csBase=p=>p.split(/[\\/]/).pop(),csDir=p=>p.replace(/[\\/][^\\/]*$/,"")||p,csRel=p=>STU.root&&p.startsWith(STU.root)?p.slice(STU.root.length).replace(/^[\\/]/,""):p;
-const csLang=p=>({py:"python",pyw:"python",js:"javascript",mjs:"javascript",cjs:"javascript",jsx:"javascript",ts:"typescript",tsx:"typescript",json:"json",html:"html",htm:"html",css:"css",c:"c",h:"cpp",cpp:"cpp",cc:"cpp",cxx:"cpp",hpp:"cpp",cs:"csharp",java:"java",go:"go",rs:"rust",ps1:"powershell",bat:"bat",cmd:"bat",sh:"shell",md:"markdown",xml:"xml",xaml:"xml",csproj:"xml",vcxproj:"xml",sql:"sql",yml:"yaml",yaml:"yaml",toml:"ini",ini:"ini",php:"php",rb:"ruby",kt:"kotlin",lua:"lua"})[p.split(".").pop().toLowerCase()]||"plaintext";
-const csCur=()=>STU.tabs[STU.cur],csDirty=t=>t.text!==t.saved;
-addEventListener("beforeunload",e=>{if(STU.tabs.some(csDirty)){e.preventDefault();e.returnValue=""}});
-let MON=null;
-function csMonaco(){return MON||(MON=new Promise(res=>{const base="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/",s=document.createElement("script");let done=false;const fin=v=>{if(!done){done=true;if(!v)MON=null;res(v)}};setTimeout(()=>fin(null),8000);s.onerror=()=>fin(null);s.src=base+"vs/loader.js";
-s.onload=()=>{window.MonacoEnvironment={getWorkerUrl:()=>"data:text/javascript;charset=utf-8,"+encodeURIComponent(`self.MonacoEnvironment={baseUrl:'${base}'};importScripts('${base}vs/base/worker/workerMain.js');`)};require.config({paths:{vs:base+"vs"}});require(["vs/editor/editor.main"],()=>fin(window.monaco),()=>fin(null))};document.head.appendChild(s)}))}
-function csAsk(title,fields,ok="OK"){return new Promise(res=>{const d=document.createElement("div");d.className="pal csm";d.innerHTML=`<div class=card><b>${E(title)}</b>${fields.map((f,i)=>`<div class=sub style="margin:12px 0 4px">${E(f.l)}</div>${f.o?`<select data-i=${i} style=width:100%></select>`:`<input data-i=${i} class=mono style=width:100% spellcheck=false>`}`).join("")}<div class=tb style="margin:16px 0 0;justify-content:flex-end"><button data-x>Cancel</button><button class=pri data-ok>${E(ok)}</button></div></div>`;document.body.appendChild(d);
-const els=[...d.querySelectorAll("[data-i]")];els.forEach((e,i)=>{const f=fields[i];if(f.o)f.o.forEach(o=>e.add(new Option(o[1],o[0])));if(f.v!=null)e.value=f.v});
-const end=v=>{d.remove();res(v)},yes=()=>end(els.map(e=>e.value));d.querySelector("[data-x]").onclick=()=>end(null);d.querySelector("[data-ok]").onclick=yes;d.onkeydown=e=>{e.stopPropagation();if(e.key=="Escape")end(null);if(e.key=="Enter")yes()};(els[0]||d.querySelector("[data-ok]")).focus()})}
-
-function studioUI(el){
-STU.bps=STU.bps||LS("csbps",{});
-el.innerHTML=`<div id=cs class="${STU.full?"full":""}">
-<div class=csbar><button id=csOpen title="Open a folder or file">📂 Open</button><button id=csNewP>✨ New project</button><button id=csSaveB title="Ctrl+S">💾 Save</button><i></i>
-<select id=csTarget title="What to run"><option value=file>Current file<option value=project>Whole project</select><select id=csConf><option>Debug<option>Release</select><input id=csArgs class=mono placeholder="Program arguments" style=width:150px><label title="Run in a separate Windows console window"><input type=checkbox id=csExt> External console</label><i></i>
-<button class=pri id=csRun title="Ctrl+F5">▶ Run</button><button id=csDebug title="F5">🐞 Debug</button><button id=csBuild title="Ctrl+Shift+B">🔨 Build</button><button id=csTest>🧪 Test</button><button id=csClean>🧹 Clean</button><button id=csStop title="Shift+F5">■ Stop</button><i></i>
-<button data-ox=vs>Open in Visual Studio</button><button data-ox=vscode>VS Code</button><button data-ox=explorer title="Open folder in Explorer">🗀</button><button id=csFull title="Full screen">⛶</button></div>
-<div class=csmain><div class=csside><div class=csst>${[["files","Files"],["search","Search"],["git","Git"],["pkg","Packages"],["tools","Toolchains"]].map(x=>`<button data-side=${x[0]}>${x[1]}</button>`).join("")}</div><div id=csSide></div></div>
-<div class=cscenter><div id=csTabs></div><div id=csEd><div id=csHost></div><div id=csWelcome></div></div>
-<div class=csbottom><div class=csbt>${[["output","Output"],["problems","Problems"],["terminal","Terminal"],["preview","Preview"]].map(x=>`<button data-bt=${x[0]}>${x[1]}</button>`).join("")}<span style=flex:1></span><button id=csExplain title="Ask the local AI about this output">Explain with Vision</button><button id=csClear>Clear</button></div>
-<div id=csB_output class=csbp><pre id=csOut></pre></div><div id=csB_problems class=csbp></div><div id=csB_terminal class=csbp><pre id=csTOut></pre></div><div id=csB_preview class=csbp></div>
-<div class=csin><span id=csPrompt class=mono></span><input id=csIn class=mono spellcheck=false></div></div></div>
-<div id=csDbg style=display:none></div></div>
-<div class=csstat><span id=csStat></span><span style=flex:1></span><span id=csPos></span><span id=csLangL></span><span id=csEngine></span><span id=csAdm></span></div></div>`;
-const root=el.querySelector("#cs");let alive=true,mon=null,med=null,deco=[],ta=null,loading=false,timer=0;
-const q=s=>root.querySelector(s);
-
-/* ---- editor (Monaco, or a plain editor when offline) ---- */
-const bpsOf=p=>STU.bps[p]||[];
-const saveBps=()=>{SVL("csbps",STU.bps);if(STU.dmode=="py"&&STU.dbg&&STU.dbg.on&&STU.dbg.state)S("dbg",{cmd:"bps",bps:STU.bps}).catch(()=>0)};
-const curStop=()=>{const s=STU.dbg&&STU.dbg.state;return s?[s.stack[s.frame][1],s.stack[s.frame][2]]:null};
-const samePath=(a,b)=>a.replace(/\\/g,"/").toLowerCase()==b.replace(/\\/g,"/").toLowerCase();
-function toggleBp(line){const t=csCur();if(!t)return;const l=new Set(bpsOf(t.path));l.has(line)?l.delete(line):l.add(line);STU.bps[t.path]=[...l].sort((a,b)=>a-b);if(!l.size)delete STU.bps[t.path];saveBps();paint();dbgPanel()}
-const probsFor=p=>[...STU.probs,...(STU.saveProbs[p]||[])].filter(x=>samePath(x.f,p));
-function paint(){const t=csCur();if(!t)return;const st=curStop(),here=st&&samePath(st[0],t.path)?st[1]:0;
-if(med&&t.model){const R=n=>new mon.Range(n,1,n,1);deco=med.deltaDecorations(deco,[...bpsOf(t.path).map(n=>({range:R(n),options:{glyphMarginClassName:"csbpg",stickiness:1}})),...(here?[{range:R(here),options:{isWholeLine:true,className:"csherem",glyphMarginClassName:"csarrow"}}]:[])]);
-mon.editor.setModelMarkers(t.model,"tb",probsFor(t.path).map(x=>{const n=Math.min(Math.max(1,x.l),t.model.getLineCount());return{startLineNumber:n,startColumn:x.c,endLineNumber:n,endColumn:t.model.getLineMaxColumn(n),message:x.m,severity:x.s=="warning"?4:8}}))}
-else if(ta){const n=ta.value.split("\n").length,b=new Set(bpsOf(t.path)),pr=new Map(probsFor(t.path).map(x=>[x.l,x]));q("#csGut").innerHTML=Array.from({length:n},(_,i)=>{const k=i+1,p=pr.get(k);return `<div data-n=${k} class="${b.has(k)?"b ":""}${here==k?"h ":""}${p?(p.s=="warning"?"w":"e"):""}" ${p?`title="${E(p.m).replace(/"/g,"&quot;")}"`:""}>${k}</div>`}).join("");q("#csGut").scrollTop=ta.scrollTop}}
-function pos(l,c){q("#csPos").textContent=csCur()?`Ln ${l}, Col ${c}`:""}
-function changed(v){const t=csCur();if(!t||loading)return;const was=csDirty(t);t.text=v;if(was!=csDirty(t))tabs()}
-function show(){const t=csCur();q("#csWelcome").style.display=t?"none":"";q("#csHost").style.display=t?"":"none";q("#csLangL").textContent=t?csLang(t.path):"";tabs();
-if(!t){welcome();pos();return}loading=true;
-if(med){if(!t.model)t.model=mon.editor.createModel(t.text,csLang(t.path));if(!t.sub)t.sub=t.model.onDidChangeContent(()=>{if(loading)return;if(csCur()===t){changed(t.model.getValue());const l=bpsOf(t.path);if(l.length){const now=med.getModel()===t.model?deco.map(i=>t.model.getDecorationRange(i)):[];const moved=[...new Set(now.slice(0,l.length).filter(Boolean).map(r=>r.startLineNumber))];if(moved.length&&moved.join()!=l.join()){STU.bps[t.path]=moved;SVL("csbps",STU.bps)}}}else t.text=t.model.getValue()});deco=med.deltaDecorations(deco,[]);med.setModel(t.model);if(t.view)med.restoreViewState(t.view);const p=med.getPosition();pos(p.lineNumber,p.column);med.focus()}
-else if(ta){ta.value=t.text;ta.scrollTop=t.scroll||0;pos(1,1)}
-loading=false;paint()}
-const keepView=()=>{const t=csCur();if(!t)return;if(med&&t.model)t.view=med.saveViewState();else if(ta)t.scroll=ta.scrollTop};
-function pick(i){keepView();STU.cur=i;show();tree()}
-function jump(line,col=1){const t=csCur();if(!t)return;if(med){med.revealLineInCenter(line);med.setPosition({lineNumber:line,column:col});med.focus()}else if(ta){const L=ta.value.split("\n"),a=L.slice(0,line-1).reduce((n,x)=>n+x.length+1,0);ta.focus();ta.setSelectionRange(a+col-1,a+col-1);ta.scrollTop=Math.max(0,(line-8)*19);pos(line,col)}}
-const curLine=()=>med?med.getPosition().lineNumber:ta?ta.value.slice(0,ta.selectionStart).split("\n").length:1;
-async function openFile(path,line,col){let i=STU.tabs.findIndex(t=>samePath(t.path,path));if(i<0){const r=await S("read",{path});i=STU.tabs.findIndex(t=>samePath(t.path,path));if(i<0){STU.tabs.push({path,text:r.text,saved:r.text,mtime:r.mtime,eol:r.eol,enc:r.enc});i=STU.tabs.length-1}}if(!alive)return;if(i!=STU.cur)pick(i);else show();if(line)jump(line,col);persist()}
-const persist=()=>SVL("cssession",{tabs:STU.tabs.map(t=>t.path),cur:STU.cur});
-function closeTab(i){const t=STU.tabs[i];if(csDirty(t)&&!confirm("Discard unsaved changes in "+csBase(t.path)+"?"))return;keepView();if(med&&med.getModel()===t.model)med.setModel(null);t.model&&t.model.dispose();STU.tabs.splice(i,1);if(STU.cur>i||STU.cur>=STU.tabs.length)STU.cur--;if(STU.cur<0&&STU.tabs.length)STU.cur=0;show();persist()}
-function tabs(){const b=q("#csTabs");b.innerHTML=STU.tabs.map((t,i)=>`<div class="cst ${i==STU.cur?"on":""}" data-i=${i} title="${E(t.path).replace(/"/g,"&quot;")}"><span>${E(csBase(t.path))}${csDirty(t)?" ●":""}</span><b data-c=${i}>×</b></div>`).join("");b.querySelectorAll(".cst").forEach(d=>{d.onclick=e=>e.target.dataset.c!=null?closeTab(+e.target.dataset.c):pick(+d.dataset.i);d.onauxclick=e=>{if(e.button==1)closeTab(+d.dataset.i)}})}
-async function save(t=csCur()){if(!t)return;const text=t.text;let r=await S("save",{path:t.path,text,mtime:t.mtime,eol:t.eol,enc:t.enc});if(r.conflict){if(!confirm(csBase(t.path)+" changed on disk. Overwrite it with your version?"))throw "conflict";r=await S("save",{path:t.path,text,eol:t.eol,enc:t.enc,force:true})}t.mtime=r.mtime;t.saved=text;STU.saveProbs[t.path]=r.probs;tabs();paint();problems()}
-const saveAll=async()=>{for(const t of STU.tabs)if(csDirty(t))await save(t)};
-async function reload(){for(const t of [...STU.tabs]){if(csDirty(t))continue;try{const r=await fetch("/api/studio",{method:"POST",headers:{"X-Token":T,"Content-Type":"application/json"},body:JSON.stringify({op:"read",path:t.path})}).then(r=>r.json());if(r.error||r.mtime==t.mtime)continue;t.text=t.saved=r.text;t.mtime=r.mtime;if(t.model){loading=true;t.model.setValue(r.text);loading=false}if(t===csCur())show()}catch{}}}
-
-/* ---- welcome, open, new project ---- */
-function welcome(){const w=q("#csWelcome"),r=(STU.info&&STU.info.recent)||[];w.innerHTML=`<div class=cswel><h2>Code Studio</h2><div class=sub>Write, run, debug and ship code without leaving the toolbox.</div><div class=tb style="margin:16px 0"><button class=pri data-w=new>✨ New project</button><button data-w=open>📂 Open folder or file</button><button data-w=clone>⬇ Clone a repository</button><button data-w=tools>🧰 Install compilers</button></div>${r.length?`<b>Recent</b>${r.map((p,i)=>`<a data-r=${i} class=mono>${E(p)}</a>`).join("")}`:""}<div class=sub style=margin-top:16px>F5 debug · Ctrl+F5 run · F9 breakpoint · F10 step over · F11 step into · Ctrl+Shift+B build · Ctrl+P go to file</div></div>`;
-w.querySelectorAll("[data-w]").forEach(b=>b.onclick=()=>({new:newProject,open:openDialog,clone,tools:()=>side("tools")})[b.dataset.w]());w.querySelectorAll("[data-r]").forEach(a=>a.onclick=()=>openPath(r[+a.dataset.r]))}
-async function openPath(path){const r=await S("open",{path});if(!r.root)return;if(r.file){if(!STU.root)await setRoot(r.root);return openFile(r.file)}await setRoot(r.root,!!r.project)}
-async function setRoot(p,proj){STU.root=p;STU.tcwd=p;STU.kids={};STU.open=new Set();STU.sel=null;STU.git=null;STU.hits=[];STU.probs=[];STU.saveProbs={};problems();if(proj!=null){STU.target=proj?"project":"file";q("#csTarget").value=STU.target}status();prompt_();await side("files")}
-async function openDialog(){const r=await csAsk("Open folder or file",[{l:"Full path",v:STU.root||(STU.info&&STU.info.home)}],"Open");if(r&&r[0])openPath(r[0])}
-async function newProject(){const r=await csAsk("New project",[{l:"Template",o:STU.info.tpl},{l:"Name",v:"MyApp"},{l:"Create inside (blank = your source\\repos folder)",v:""}],"Create");if(!r)return;toast("Creating "+r[1]+"...");const p=await S("new",{tpl:r[0],name:r[1],parent:r[2]});await openPath(p.root);STU.target=["web","py","pygui","c","cpp","java","ps"].includes(r[0])?"file":"project";q("#csTarget").value=STU.target;if(p.main)await openFile(p.main)}
-async function clone(){const r=await csAsk("Clone a Git repository",[{l:"Repository address (https or ssh)",v:""},{l:"Into folder (blank = your source\\repos folder)",v:""}],"Clone");if(!r)return;const o=await S("git",{k:"clone",v:r[0],dest:r[1]});STU.pending=o.root;bottom("output");poll(true)}
-
-/* ---- side panels ---- */
-async function side(k){STU.side=k;root.querySelectorAll("[data-side]").forEach(b=>b.classList.toggle("on",b.dataset.side==k));const p=q("#csSide");
-if(k=="files"){p.innerHTML=`<div class=csacts><button data-a=newfile title="New file">＋ File</button><button data-a=newdir title="New folder">＋ Folder</button><button data-a=rename>Rename</button><button data-a=delete>Delete</button><button data-a=refresh title=Refresh>⟳</button></div><div id=csTree></div>`;p.querySelectorAll("[data-a]").forEach(b=>b.onclick=()=>fileAct(b.dataset.a));await tree(true)}
-else if(k=="search"){p.innerHTML=`<div class=cspad><input id=csQ placeholder="Search in all files" style=width:100%><label class=sub><input type=checkbox id=csCase> Match case</label><div id=csHits></div></div>`;const i=q("#csQ");i.value=STU.q;const draw=()=>{q("#csHits").innerHTML=STU.hits.map((h,n)=>`<a data-h=${n}><b>${E(csRel(h[0]))}:${h[1]}</b><span class=mono>${E(h[2])}</span></a>`).join("")||(STU.q?"<div class=sub>No matches</div>":"");q("#csHits").querySelectorAll("a").forEach(a=>a.onclick=()=>{const h=STU.hits[+a.dataset.h];openFile(h[0],h[1])})};i.onkeydown=async e=>{if(e.key!="Enter")return;if(!STU.root)return toast("Open a folder first");STU.q=i.value;await saveAll();STU.hits=await S("search",{q:i.value,case:q("#csCase").checked});draw()};draw();i.focus()}
-else if(k=="git")gitPanel();else if(k=="pkg")pkgPanel();else toolsPanel()}
-async function kids(p){STU.kids[p]=await S("tree",{path:p})}
-async function tree(fresh){const box=q("#csTree");if(!box)return;if(!STU.root){box.innerHTML=`<div class="cspad sub">No folder is open.</div>`;return}if(fresh){for(const p of [STU.root,...STU.open]){try{await kids(p)}catch{STU.open.delete(p)}}}if(!STU.kids[STU.root])await kids(STU.root);if(!alive||!q("#csTree"))return;
-const flat=[],walk=(p,d)=>(STU.kids[p]||[]).forEach(x=>{flat.push([x,d]);if(x[2]&&STU.open.has(x[1]))walk(x[1],d+1)});walk(STU.root,0);const c=csCur();
-q("#csTree").innerHTML=`<div class=csroot title="${E(STU.root).replace(/"/g,"&quot;")}">${E(csBase(STU.root)||STU.root)}</div>`+flat.map(([x,d],i)=>`<div class="csf ${STU.sel&&STU.sel[1]==x[1]?"sel":""} ${c&&c.path==x[1]?"on":""}" data-i=${i} style="padding-left:${8+d*13}px"><span>${x[2]?(STU.open.has(x[1])?"▾":"▸"):"·"}</span>${E(x[0])}</div>`).join("");
-q("#csTree").querySelectorAll(".csf").forEach(r=>r.onclick=async()=>{const x=flat[+r.dataset.i][0];STU.sel=x;if(x[2]){if(STU.open.has(x[1]))STU.open.delete(x[1]);else{await kids(x[1]);STU.open.add(x[1])}tree()}else{await tree();openFile(x[1])}});q("#csTree .csroot").onclick=()=>{STU.sel=null;tree()}}
-async function fileAct(a){if(!STU.root)return toast("Open a folder first");if(a=="refresh"){await tree(true);return reload()}const s=STU.sel,parent=s?(s[2]?s[1]:csDir(s[1])):STU.root;
-if(a=="newfile"||a=="newdir"){const r=await csAsk(a=="newfile"?"New file in "+csBase(parent):"New folder in "+csBase(parent),[{l:"Name",v:""}],"Create");if(!r)return;const o=await S(a,{parent,name:r[0]});if(parent!=STU.root)STU.open.add(parent);await tree(true);if(a=="newfile")openFile(o.path);return}
-if(!s)return toast("Select a file or folder first");const inside=t=>t.path==s[1]||t.path.startsWith(s[1]+STU.info.sep);
-if(STU.tabs.some(t=>inside(t)&&csDirty(t)))return toast("Save your changes first");
-if(a=="rename"){const r=await csAsk("Rename "+s[0],[{l:"New name",v:s[0]}],"Rename");if(!r)return;await S("rename",{path:s[1],name:r[0]})}else{if(!confirm("Move "+s[0]+" to the Recycle Bin?"))return;await S("delete",{path:s[1]})}
-for(let i=STU.tabs.length-1;i>=0;i--)if(inside(STU.tabs[i]))closeTab(i);STU.open.delete(s[1]);STU.sel=null;tree(true)}
-async function quickOpen(){if(!STU.root)return openDialog();const all=await S("files"),d=document.createElement("div");d.className="pal csm";d.innerHTML=`<div class=card style="width:min(620px,92vw)"><input placeholder="Go to file..." style=width:100% spellcheck=false><div class=csq></div></div>`;document.body.appendChild(d);const i=d.querySelector("input"),l=d.querySelector(".csq");let m=[],n=0;
-const draw=()=>{const t=i.value.toLowerCase().replace(/\s/g,"");m=all.filter(p=>{let k=0;const s=csRel(p).toLowerCase();for(const ch of t){k=s.indexOf(ch,k)+1;if(!k)return false}return true}).sort((a,b)=>(csBase(b).toLowerCase().includes(t)-csBase(a).toLowerCase().includes(t))||a.length-b.length).slice(0,14);n=Math.min(n,Math.max(0,m.length-1));l.innerHTML=m.map((p,k)=>`<a data-k=${k} class="mono ${k==n?"on":""}">${E(csRel(p))}</a>`).join("")||"<div class=sub>No files</div>";l.querySelectorAll("a").forEach(a=>a.onclick=()=>go_(+a.dataset.k))};
-const go_=k=>{d.remove();if(m[k])openFile(m[k])};i.oninput=()=>{n=0;draw()};d.onclick=e=>{if(e.target===d)d.remove()};d.onkeydown=e=>{e.stopPropagation();if(e.key=="Escape")d.remove();else if(e.key=="Enter")go_(n);else if(e.key=="ArrowDown"||e.key=="ArrowUp"){e.preventDefault();n=(n+(e.key=="ArrowDown"?1:-1)+m.length)%Math.max(1,m.length);draw()}};draw();i.focus()}
-
-/* ---- git ---- */
-async function gitPanel(){const p=q("#csSide");if(!STU.root){p.innerHTML=`<div class=cspad><div class=sub>Open a folder, or clone a repository.</div><button id=gcl>Clone</button></div>`;q("#gcl").onclick=clone;return}
-p.innerHTML=`<div class="cspad sub">Reading repository...</div>`;let g;try{g=await S("git",{k:"status"})}catch{p.innerHTML=`<div class=cspad><button id=gtl>Install Git</button></div>`;q("#gtl").onclick=()=>side("tools");return}if(!alive||STU.side!="git")return;STU.git=g;
-if(!g.repo){p.innerHTML=`<div class=cspad><div class=sub>This folder is not a Git repository.</div><button class=pri id=gin>Initialize repository</button><button id=gcl>Clone another</button></div>`;q("#gin").onclick=async()=>{await S("git",{k:"init"});gitPanel()};q("#gcl").onclick=clone;return}
-p.innerHTML=`<div class=cspad><div class=mono>${E(g.head)}</div><div class=csacts><button data-g=pull>⬇ Pull</button><button data-g=push>⬆ Push</button><button data-g=switch>Switch</button><button data-g=newbranch>New branch</button><button data-g=refresh>⟳</button></div><textarea id=gmsg placeholder="Commit message" rows=2 style=width:100%></textarea><div class=csacts><button data-g=stageall>Stage all</button><button class=pri data-g=commit>Commit</button></div><b>Changes (${g.files.length})</b><div id=gfiles>${g.files.map((f,i)=>`<div class=csg data-i=${i}><code>${E(f[0]+f[1])}</code><span title="Show diff">${E(f[2])}</span><button data-f=${i}>${f[0]!=" "&&f[0]!="?"?"−":"＋"}</button></div>`).join("")||"<div class=sub>Nothing changed</div>"}</div><b>History</b><pre class=cslog>${E(g.log)}</pre></div>`;
-p.querySelectorAll(".csg span").forEach(s=>s.onclick=async()=>{const r=await S("git",{k:"diff",v:g.files[+s.parentNode.dataset.i][2]});STU.out=r.out;diffView=true;bottom("output");output()});
-p.querySelectorAll("[data-f]").forEach(b=>b.onclick=async()=>{const f=g.files[+b.dataset.f];await saveAll();await S("git",{k:f[0]!=" "&&f[0]!="?"?"unstage":"stage",v:f[2]});gitPanel()});
-p.querySelectorAll("[data-g]").forEach(b=>b.onclick=async()=>{const k=b.dataset.g;if(k=="refresh")return gitPanel();await saveAll();if(k=="pull"||k=="push"){await S("git",{k});bottom("output");return poll(true)}
-if(k=="stageall")await S("git",{k:"stage"});else if(k=="commit"){await S("git",{k,v:q("#gmsg").value});toast("Committed")}else{const r=await csAsk(k=="switch"?"Switch branch":"New branch",[k=="switch"?{l:"Branch",o:g.branches.map(x=>[x,x])}:{l:"Branch name",v:""}]);if(!r)return;await S("git",{k,v:r[0]});await reload()}gitPanel()})}
-
-/* ---- packages ---- */
-function pkgPanel(){const p=q("#csSide");p.innerHTML=`<div class=cspad><b>Packages</b><select id=pt style=width:100%><option value=pip>Python (pip)<option value=npm>JavaScript (npm)<option value=dotnet>.NET (NuGet)<option value=cargo>Rust (Cargo)</select><input id=pn class=mono placeholder="Package name" style=width:100%><div class=csacts><button class=pri data-p=add>Install</button><button data-p=remove>Uninstall</button><button data-p=list>List</button><button data-p=restore title="Install everything the project asks for">Restore all</button></div><button data-p=venv>Create Python virtual environment (.venv)</button><div class=sub>Python uses the project's .venv when there is one.</div></div>`;
-const t=csCur(),l=t?csLang(t.path):"";q("#pt").value=l=="csharp"?"dotnet":l=="rust"?"cargo":/script/.test(l)?"npm":"pip";
-p.querySelectorAll("[data-p]").forEach(b=>b.onclick=async()=>{if(!STU.root)return toast("Open a folder first");const act=b.dataset.p;await saveAll();await S("pkg",{tool:act=="venv"?"pip":q("#pt").value,act,name:q("#pn").value});bottom("output");poll(true)})}
-
-/* ---- toolchains ---- */
-async function toolsPanel(force){const p=q("#csSide");const draw=()=>{p.innerHTML=`<div class=cspad><b>Installed</b>${STU.tools?STU.tools.map(t=>`<div class=cstool title="${E(t[2]).replace(/"/g,"&quot;")}"><span>${t[1]?"✅":"⚪"} ${E(t[0])}</span><small>${E(t[1]||"not found")}</small></div>`).join(""):"<div class=sub>Checking...</div>"}<button id=tr>Check again</button><b>Install with winget</b>${STU.info.inst.map(i=>`<label><input type=checkbox value=${i[0]}> ${E(i[1])}</label>`).join("")}<button class=pri id=ti>Install selected</button><pre id=tj class=cslog></pre></div>`;
-q("#tr").onclick=()=>toolsPanel(true);q("#ti").onclick=async()=>{const ids=[...p.querySelectorAll("input:checked")].map(c=>c.value);if(!ids.length)return toast("Tick something to install");if(!confirm("Download and install "+ids.length+" item(s)? Large ones can take a long time."))return;await S("install",{ids});watchJob()}};
-draw();if(force||!STU.tools){STU.tools=null;draw();STU.tools=await S("tools");if(alive&&STU.side=="tools")draw()}api("job").then(j=>{if(j.run)watchJob()})}
-let jobT=0;function watchJob(){clearInterval(jobT);jobT=setInterval(async()=>{const j=await api("job"),o=q("#tj");if(!alive||!o)return clearInterval(jobT);o.textContent=j.log.slice(-3000);o.scrollTop=1e9;if(!j.run){clearInterval(jobT);toast("Installer finished","Check the log, then press Check again");STU.tools=null}},1000)}
-
-/* ---- bottom panel ---- */
-let diffView=false;
-function bottom(k){STU.bottom=k;root.querySelectorAll("[data-bt]").forEach(b=>b.classList.toggle("on",b.dataset.bt==k));["output","problems","terminal","preview"].forEach(x=>q("#csB_"+x).style.display=x==k?"":"none");q(".csin").style.display=k=="output"||k=="terminal"?"":"none";prompt_();if(k=="preview")preview();output();problems()}
-function prompt_(){const t=STU.bottom=="terminal";q("#csPrompt").textContent=t?(csBase(STU.tcwd||"")||"~")+" >":"input >";q("#csIn").placeholder=t?(STU.run?"Type input for the running command":"Type a command and press Enter"):"Type input for your program and press Enter"}
-function output(){for(const id of ["#csOut","#csTOut"]){const o=q(id),end=o.parentNode.scrollHeight-o.parentNode.scrollTop-o.parentNode.clientHeight<40;if(o.textContent!==STU.out){if(diffView)o.innerHTML=STU.out.split("\n").map(l=>`<span class="${l[0]=="+"?"add":l[0]=="-"?"del":""}">${E(l)}</span>`).join("\n");else o.textContent=STU.out||"Output appears here.";if(end)o.parentNode.scrollTop=1e9}}}
-function problems(){const all=[...STU.probs,...Object.values(STU.saveProbs).flat()],b=root.querySelector('[data-bt=problems]');b.textContent="Problems"+(all.length?` (${all.length})`:"");q("#csB_problems").innerHTML=all.map((x,i)=>`<a class=cspr data-i=${i}>${x.s=="warning"?"⚠":"⛔"} <span>${E(x.m)}</span><small class=mono>${E(csRel(x.f))}:${x.l}</small></a>`).join("")||`<div class="cspad sub">No problems found.</div>`;q("#csB_problems").querySelectorAll("a").forEach(a=>a.onclick=()=>{const x=all[+a.dataset.i];openFile(x.f,x.l,x.c)})}
-async function preview(){const b=q("#csB_preview"),t=csCur();if(t&&/\.(html?|svg)$/i.test(t.path)){const r=await S("preview",{file:t.path});STU.preview=r.url}if(!STU.preview){b.innerHTML=`<div class="cspad sub">Open an HTML file and press Run to preview it here.</div>`;return}b.innerHTML=`<iframe sandbox="allow-scripts allow-same-origin allow-forms allow-modals" src="${STU.preview}"></iframe>`}
-q("#csIn").onkeydown=async e=>{const i=e.target;if(e.key=="ArrowUp"&&STU.bottom=="terminal"){i.value=STU.hist.pop()||i.value;return}if(e.key!="Enter")return;const v=i.value;i.value="";diffView=false;
-if(STU.run){await S("stdin",{text:v})}else if(STU.bottom=="terminal"){if(!v.trim())return;STU.hist.push(v);if(/^(cls|clear)$/i.test(v.trim())){STU.out="";return output()}const r=await S("term",{cwd:STU.tcwd||STU.root,cmd:v});if(r.cwd)STU.tcwd=r.cwd;prompt_();if(!r.id)STU.out+=`\n[folder: ${STU.tcwd}]\n`;output()}else return toast("No program is running");poll(true)};
-
-/* ---- run / debug ---- */
-const payload=()=>({file:csCur()?csCur().path:"",target:STU.target,config:STU.config,args:STU.args,external:STU.ext,bps:STU.bps});
-async function act(action){const t=csCur();if(!t&&STU.target=="file")return toast("Open a file first");await saveAll();if(action=="run"&&t&&/\.(html?|svg)$/i.test(t.path))return bottom("preview");STU.dmode=null;diffView=false;const r=await S("run",{...payload(),action});if(r.external)return toast("Opened in a console window");bottom("output");poll(true)}
-async function debug(){if(STU.dbg&&STU.dbg.on&&STU.dmode=="py")return step("continue");if(STU.run&&STU.dmode&&STU.dmode!="py")return step("continue");const t=csCur();if(!t)return toast("Open a file first");await saveAll();diffView=false;const py=/\.pyw?$/i.test(t.path),none=!Object.keys(STU.bps).length;const r=await S("debug",{...payload(),stop:py&&none});STU.dmode=r.mode;STU.dlog=[];bottom("output");dbgPanel();poll(true);if(r.init&&r.init.length)setTimeout(async()=>{for(const c of r.init){try{await S("stdin",{text:c})}catch{break}}},1200)}
-async function step(c){if(!STU.run)return;if(STU.dmode=="py"){if(!STU.dbg||!STU.dbg.state)return;await S("dbg",{cmd:c,bps:STU.bps})}else if(STU.dmode){const m=STU.dmode=="node"?{continue:"c",next:"n",step:"s",out:"o"}:{continue:"continue",next:"next",step:"step",out:"finish"};await S("stdin",{text:m[c]})}poll(true)}
-const stop=async()=>{await S("stop");poll(true)};
-function dbgPanel(){const p=q("#csDbg"),on=STU.run&&STU.dmode;p.style.display=on?"":"none";root.querySelector(".csmain").classList.toggle("dbg",!!on);if(!on)return;const s=STU.dbg&&STU.dbg.state,py=STU.dmode=="py",off=py&&!s?"disabled":"";
-const typed=p.querySelector("#dx")?p.querySelector("#dx").value:"";
-p.innerHTML=`<div class=cspad><div class=csacts><button data-s=continue ${off} title=F5>▶ Continue</button><button data-s=next ${off} title=F10>↷ Over</button><button data-s=step ${off} title=F11>↓ Into</button><button data-s=out ${off} title=Shift+F11>↑ Out</button><button data-s=stop title=Shift+F5>■ Stop</button></div>`+(py?(s?`<div class=sub>${E(s.why)}</div><b>Call stack</b>${s.stack.map((f,i)=>`<a data-fr=${i} class="${i==s.frame?"on":""}">${E(f[0])} <small>${E(csBase(f[1]))}:${f[2]}</small></a>`).join("")}<b>Variables</b><div class=csvars>${s.locals.map(v=>`<div class=mono><b>${E(v[0])}</b> <small>${E(v[1])}</small><br>${E(v[2])}</div>`).join("")||"<div class=sub>None yet</div>"}</div><b>Evaluate</b><input id=dx class=mono placeholder="expression, then Enter" style=width:100%><pre class=cslog>${E(STU.dlog.join("\n"))}</pre>`:`<div class=sub>Running... it will pause at your next breakpoint.</div>`):`<div class=sub>${STU.dmode=="node"?"Node debugger":"GDB"} is running in the Output panel. Use the buttons, or type debugger commands in the input box.</div>`)+`<b>Breakpoints</b>${Object.entries(STU.bps).flatMap(([f,l])=>l.map(n=>[f,n])).map((x,i)=>`<a data-bp=${i}>● ${E(csBase(x[0]))}:${x[1]}</a>`).join("")||"<div class=sub>Click next to a line number, or press F9.</div>"}</div>`;
-p.querySelectorAll("[data-s]").forEach(b=>b.onclick=()=>b.dataset.s=="stop"?stop():step(b.dataset.s));p.querySelectorAll("[data-fr]").forEach(a=>a.onclick=()=>S("dbg",{cmd:"frame",i:+a.dataset.fr}).then(()=>poll(true)));
-const bl=Object.entries(STU.bps).flatMap(([f,l])=>l.map(n=>[f,n]));p.querySelectorAll("[data-bp]").forEach(a=>a.onclick=()=>openFile(bl[+a.dataset.bp][0],bl[+a.dataset.bp][1]));
-const x=p.querySelector("#dx");if(x){x.value=typed;x.onkeydown=async e=>{if(e.key=="Enter"&&x.value.trim()){const v=x.value;x.value="";await S("dbg",{cmd:"eval",expr:v,i:s.frame});poll(true);setTimeout(()=>{const n=q("#dx");n&&n.focus()},500)}}}}
-let polling=false,again=false;
-async function poll(now){if(!alive)return;if(polling){again=again||now;return}polling=true;clearTimeout(timer);try{const r=await S("poll",{since:STU.next});if(!alive)return;
-if(r.id!=STU.id){STU.id=r.id;STU.next=0;STU.out="";STU.probs=[];const f=await S("poll",{since:0});Object.assign(r,f);diffView=false}
-if(r.out&&!diffView){STU.out+=r.out.slice(Math.max(0,r.out.length-(r.next-STU.next)));if(STU.out.length>300000)STU.out=STU.out.slice(-250000)}STU.next=r.next;
-const was=STU.run;STU.run=r.run;const d=r.dbg,newStop=d.seq!=STU.dseq,newEval=d.rseq!=STU.rseq;STU.dseq=d.seq;STU.rseq=d.rseq;STU.dbg=d;if(r.kind=="debug"&&d.on)STU.dmode="py";
-if(newEval&&d.reply){STU.dlog.push("> "+d.reply.expr+"\n"+d.reply.value);STU.dlog=STU.dlog.slice(-20)}
-output();if(was!=r.run||newStop||newEval){prompt_();status()}
-if(!r.run&&r.id&&STU.done!==r.id){STU.done=r.id;STU.probs=r.probs;problems();paint();if(r.code&&r.probs.length&&r.kind!="term")bottom("problems");await reload();if(STU.side=="files")tree(true);if(STU.side=="git")gitPanel();if(STU.pending&&r.code===0){const p=STU.pending;STU.pending=null;openPath(p)}else STU.pending=null;dbgPanel()}
-else if(newStop||newEval||was!=r.run){const st=curStop();if(st&&newStop)await openFile(st[0],st[1]).catch(()=>0);else paint();dbgPanel()}
-}catch{}finally{polling=false;if(alive){const n=again;again=false;timer=setTimeout(poll,n?60:STU.run?350:2000)}}}
-function status(){q("#csStat").textContent=(STU.run?"● Running   ":"Ready   ")+(STU.root||"No folder open");q(".csstat").classList.toggle("run",STU.run);q("#csStop").disabled=!STU.run;["#csRun","#csBuild","#csTest","#csClean"].forEach(i=>q(i).disabled=STU.run)}
-
-/* ---- wiring ---- */
-const guard=f=>(...a)=>Promise.resolve(f(...a)).catch(()=>0);
-q("#csOpen").onclick=guard(openDialog);q("#csNewP").onclick=guard(newProject);q("#csSaveB").onclick=guard(()=>save());q("#csRun").onclick=guard(()=>act("run"));q("#csBuild").onclick=guard(()=>act("build"));q("#csTest").onclick=guard(()=>act("test"));q("#csClean").onclick=guard(()=>act("clean"));q("#csDebug").onclick=guard(debug);q("#csStop").onclick=guard(stop);
-q("#csFull").onclick=()=>{STU.full=!STU.full;root.classList.toggle("full",STU.full);(STU.full?document.body:el).appendChild(root);med&&med.focus()};
-[["#csTarget","target"],["#csConf","config"],["#csArgs","args"]].forEach(([i,k])=>{q(i).value=STU[k];q(i).oninput=()=>STU[k]=q(i).value});q("#csExt").checked=STU.ext;q("#csExt").onchange=e=>STU.ext=e.target.checked;
-root.querySelectorAll("[data-ox]").forEach(b=>b.onclick=guard(async()=>{await saveAll();await S("openext",{k:b.dataset.ox})}));
-root.querySelectorAll("[data-side]").forEach(b=>b.onclick=guard(()=>side(b.dataset.side)));root.querySelectorAll("[data-bt]").forEach(b=>b.onclick=()=>bottom(b.dataset.bt));
-q("#csClear").onclick=()=>{STU.out="";STU.probs=[];STU.saveProbs={};output();problems();paint()};
-q("#csExplain").onclick=()=>STU.out.trim()?askV(STU.out.slice(-3500)):toast("Nothing to explain yet");
-const keys=e=>{if(document.querySelector(".csm")||$("xCmd").style.display=="flex")return;const k=e.key,c=e.ctrlKey||e.metaKey,s=e.shiftKey,l=k.toLowerCase();let f=null;
-if(k=="F5")f=c?()=>act("run"):s?stop:debug;else if(k=="F9")f=()=>toggleBp(curLine());else if(k=="F10")f=()=>step("next");else if(k=="F11")f=()=>step(s?"out":"step");
-else if(c&&l=="s")f=s?saveAll:()=>save();else if(c&&s&&l=="b")f=()=>act("build");else if(c&&s&&l=="f")f=()=>side("search");else if(c&&!s&&l=="p")f=quickOpen;
-if(f){e.preventDefault();e.stopPropagation();guard(f)()}};
-addEventListener("keydown",keys,true);
-(async()=>{STU.info=await S("init");if(!alive)return;q("#csAdm").textContent=STU.info.admin?"⚠ Code runs as Administrator":"";
-if(!STU.ready){STU.ready=true;if(STU.info.root){STU.root=STU.tcwd=STU.info.root}const ss=LS("cssession",null);if(ss){for(const p of ss.tabs.slice(0,12)){try{const r=await fetch("/api/studio",{method:"POST",headers:{"X-Token":T,"Content-Type":"application/json"},body:JSON.stringify({op:"read",path:p})}).then(r=>r.json());if(!r.error)STU.tabs.push({path:p,text:r.text,saved:r.text,mtime:r.mtime,eol:r.eol,enc:r.enc})}catch{}}STU.cur=Math.min(ss.cur,STU.tabs.length-1);if(STU.cur<0&&STU.tabs.length)STU.cur=0}}
-q("#csEngine").textContent="Loading editor...";mon=await csMonaco();if(!alive)return;const host=q("#csHost");
-if(mon){med=mon.editor.create(host,{model:null,theme:document.documentElement.className=="light-theme"?"vs":"vs-dark",automaticLayout:true,glyphMargin:true,fontSize:13,minimap:{enabled:true},scrollBeyondLastLine:false,fixedOverflowWidgets:true});med.onMouseDown(e=>{if(e.target.type==2||e.target.type==3)toggleBp(e.target.position.lineNumber)});med.onDidChangeCursorPosition(e=>pos(e.position.lineNumber,e.position.column));q("#csEngine").textContent="Monaco editor"}
-else{host.innerHTML=`<div id=csGut></div><textarea id=csTa spellcheck=false wrap=off></textarea>`;ta=q("#csTa");q("#csEngine").textContent="Basic editor (offline)";ta.oninput=()=>{changed(ta.value);paint()};ta.onscroll=()=>q("#csGut").scrollTop=ta.scrollTop;ta.onkeyup=ta.onclick=()=>{const a=ta.value.slice(0,ta.selectionStart).split("\n");pos(a.length,a[a.length-1].length+1)};
-ta.onkeydown=e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(e.key=="Tab"&&!e.shiftKey){e.preventDefault();document.execCommand("insertText",false,"    ")}else if(e.key=="Enter"){e.preventDefault();const line=ta.value.slice(0,ta.selectionStart).split("\n").pop();document.execCommand("insertText",false,"\n"+line.match(/^\s*/)[0]+(/[{:(\[]\s*$/.test(line)?"    ":""))}};q("#csGut").onclick=e=>{if(e.target.dataset.n)toggleBp(+e.target.dataset.n)}}
-STU.dseq=-1;status();show();await side(STU.side);bottom(STU.bottom);poll(true)})().catch(()=>0);
-if(STU.full)document.body.appendChild(root);status();bottom(STU.bottom);
-return()=>{keepView();alive=false;clearTimeout(timer);clearInterval(jobT);removeEventListener("keydown",keys,true);document.querySelectorAll(".csm").forEach(d=>d.remove());STU.tabs.forEach(t=>{t.sub&&t.sub.dispose();t.sub=null});if(med){med.setModel(null);med.dispose()}root.remove()}}
+function th(el){const T={
+proc:["Fake processes",`<div class=tb><button class=pri id=a1>Scan</button><span style=color:var(--m)>Looks for impostors of system processes: wrong folder, wrong parent, lookalike names, duplicates.</span></div><pre id=o>Press Scan.</pre>`,()=>{$("a1").onclick=async()=>{$("o").textContent="Scanning...";$("o").textContent=(await api("fakeprocs")).join("\n")}}],
+hunt:["Hiding places",`<div class=tb><button class=pri id=a1>Hunt</button><span style=color:var(--m)>Checks WMI subscriptions, debugger hijacks, AppInit DLLs, Winlogon, services, tasks and startup items in user-writable folders. Known vendors are skipped.</span></div><pre id=o class=sc style="height:44vh">Press Hunt (takes about a minute).</pre>`,()=>{$("a1").onclick=async()=>{$("o").textContent="Hunting...";$("o").textContent=(await api("hunt")).join("\n")}}],
+live:["Live alerts",`<div class=tb><button class=pri id=a1>-</button><button id=a2>Clear</button><span style=color:var(--m)>Checks every 2 minutes for new services, scheduled tasks and startup items, and alerts you (and Discord).</span></div><div id=o></div>`,poll=>{const f=async(op="get")=>{const r=await api("pwset",{op});$("a1").textContent=r.on?"Stop watching":"Start watching";$("a1").onclick=()=>f(r.on?"off":"on");$("o").innerHTML=r.new.map(x=>`<div>&#9888; ${E(x.t)} ${E(x.m)}</div>`).join("")||"<span style=color:var(--m)>Nothing new.</span>"};$("a2").onclick=()=>f("clear");f();poll(()=>f(),10000)}],
+file:["Check a file",`<div class=tb><input id=a1 class=mono placeholder="Path of a file" style=flex:1><button class=pri id=a2>Check</button></div><div class=tb><button id=a3>Ask Vision: is this safe?</button><button id=a4>Move to quarantine</button><button id=a5>Open in Windows Sandbox (no network)</button><button id=a6>Shred (can't be undone)</button></div><pre id=o class=sc style="height:40vh">Shows the signature, hashes, entropy, download mark and a VirusTotal lookup (add a free key in Settings).</pre>`,()=>{const p=()=>$("a1").value.trim().replace(/^"|"$/g,"");$("a2").onclick=async()=>{$("o").textContent="Checking...";$("o").textContent=await api("checkfile",{path:p()})};$("a3").onclick=async()=>{const t=await api("checkfile",{path:p()});$("o").textContent=t;askV("Is this file safe to run? Explain using only these facts and say how confident you are:\n"+t)};$("a4").onclick=async()=>{if(confirm("Move this file into quarantine?")){await api("quar",{op:"add",path:p()});toast("Quarantined")}};$("a5").onclick=async()=>toast(await api("sandbox",{path:p()}));$("a6").onclick=async()=>{if(confirm("Overwrite and permanently delete this file?"))toast(await api("shred",{path:p()}))}}],
+dl:["Downloads",`<div class=tb><button class=pri id=a1>Scan Downloads</button><span style=color:var(--m)>Programs and scripts in Downloads, with signature and download-mark status.</span></div><div class=sc style=max-height:30vh><table><thead><tr><th>File<th>Signature<th>From web<th></thead><tbody id=t></tbody></table></div><pre id=o style=margin-top:10px></pre>`,()=>{$("a1").onclick=async()=>{$("t").innerHTML="<tr><td colspan=4>Checking (can take a minute)...";const r=await api("dlscan");$("t").innerHTML=r.map((x,i)=>`<tr><td class=mono style=word-break:break-all>${E(x.p)}<td style="color:${x.s=="Valid"?"#34d399":x.s=="NotSigned"?"#fbbf24":"#f87171"}">${x.s}<td>${x.web?"yes":"-"}<td><button onclick="DC(${i})">Check</button>`).join("")||"<tr><td colspan=4>No programs or scripts found.";window.DC=async i=>{$("o").textContent="Checking...";$("o").textContent=await api("checkfile",{path:r[i].p})}}}],
+qu:["Quarantine",`<div class=tb><input id=a1 class=mono placeholder="File to quarantine" style=flex:1><button class=pri id=a2>Quarantine</button></div><table><thead><tr><th>Original place<th>When<th></thead><tbody id=t></tbody></table>`,()=>{const f=async b=>{const r=await api("quar",b||{});$("t").innerHTML=r.map((x,i)=>`<tr><td class=mono style=word-break:break-all>${E(x.orig)}<td>${x.t}<td><button onclick="QR(${i})">Restore</button> <button onclick="QD(${i})">Delete</button>`).join("")||"<tr><td colspan=3>Nothing in quarantine.";window.QR=i=>f({op:"restore",id:r[i].id});window.QD=i=>confirm("Delete permanently?")&&f({op:"delete",id:r[i].id})};$("a2").onclick=()=>f({op:"add",path:$("a1").value});f()}],
+ext:["Browser extensions",`<div class=tb><button class=pri id=a1>Audit Chrome and Edge extensions</button><span style=color:var(--m)>Sorted by how many broad permissions each one asks for.</span></div><table><thead><tr><th>Browser<th>Extension<th>Version<th>Broad permissions</thead><tbody id=t></tbody></table>`,()=>{$("a1").onclick=async()=>{const r=await api("extaudit");$("t").innerHTML=r.map(x=>`<tr><td>${x.b}<td>${E(x.n)}<td>${E(x.v)}<td style="color:${x.risk>3?"#f87171":x.risk?"#fbbf24":"inherit"}">${x.p.map(E).join(", ")||"-"}`).join("")||"<tr><td colspan=4>No extensions found."}}],
+out:["Outdated apps",`<div class=tb><button class=pri id=a1>Check for updates</button><button id=a2>Update all</button><span style=color:var(--m)>Browsers, readers, archivers and similar are listed first.</span></div><table><thead><tr><th>App<th>Installed<th>Available<th></thead><tbody id=t></tbody></table><pre id=o></pre>`,()=>{$("a1").onclick=async()=>{$("t").innerHTML="<tr><td colspan=4>Checking (can take a minute)...";const r=await api("outdated");$("t").innerHTML=r.rows.map(x=>`<tr><td>${E(x.n)}<td>${E(x.v)}<td>${E(x.a)}<td>${x.crit?"<span class=chip style=background:rgba(245,158,11,.15);color:#fbbf24>security-critical</span>":""}`).join("")||"<tr><td colspan=4>Everything is up to date.";$("o").textContent=r.raw}; $("a2").onclick=()=>{if(confirm("Update all apps with winget?"))api("maint",{keys:["upall"]})}}],
+rec:["Recent files",`<div class=tb><button class=pri id=a1>Show recently changed files</button><span style=color:var(--m)>Downloads, Desktop and Documents, newest first. Handy for spotting something that appeared on its own.</span></div><div class=sc><table><thead><tr><th>Changed<th>File<th>Size</thead><tbody id=t></tbody></table></div>`,()=>{$("a1").onclick=async()=>{const r=await api("recentfiles");$("t").innerHTML=r.map(x=>`<tr><td class=mono>${new Date(x.m*1000).toLocaleString()}<td class=mono style=word-break:break-all>${E(x.p)}<td>${B(x.s)}`).join("")}}],
+crit:["Critical files",`<div class=tb><button id=a1>Baseline the drivers folder</button><button id=a2>Baseline the hosts folder</button><button class=pri id=a3>Check for changes</button><span style=color:var(--m)>Saves a fingerprint of each file, then shows what changed. Needs the Watchers tool to be on.</span></div><pre id=o></pre>`,()=>{const add=p=>async()=>{$("o").textContent="Scanning...";await api("fim",{op:"add",path:p});$("o").textContent="Baseline saved for "+p};$("a1").onclick=add("C:\\Windows\\System32\\drivers");$("a2").onclick=add("C:\\Windows\\System32\\drivers\\etc");$("a3").onclick=async()=>{$("o").textContent="Checking...";$("o").textContent=(await api("fim",{op:"check"})).report.join("\n")}}],
+scr:["Script check",`<textarea id=a1 style="width:100%;height:24vh" class=mono placeholder="Paste a PowerShell script to look for dangerous behaviour before you run it"></textarea><div class=tb style="margin:10px 0"><button class=pri id=a2>Check script</button><button id=a3>Ask Vision to explain it</button></div><pre id=o></pre>`,()=>{$("a2").onclick=()=>{const t=$("a1").value,f=PSR.filter(r=>r[0].test(t));$("o").textContent=f.length?f.map(r=>(r[2]=="high"?"HIGH  ":"MEDIUM ")+r[1]).join("\n"):"No dangerous patterns found. That doesn't make it safe: read it before running."};$("a3").onclick=()=>{if($("a1").value.trim())askV("Explain what this PowerShell script does, step by step, and say whether it looks malicious:\n"+$("a1").value.slice(0,3500))}}],
+phi:["Phishing helper",`<textarea id=a1 style="width:100%;height:24vh" placeholder="Paste a suspicious email, text message or link"></textarea><div class=tb style="margin:10px 0"><button class=pri id=a2>Ask Vision for red flags</button></div><div style=color:var(--m)>Analysed locally by Vision. Never click the link while checking.</div>`,()=>{$("a2").onclick=()=>{if($("a1").value.trim())askV("Is this message likely phishing or a scam? List the red flags and what I should do. Do not follow any links.\n\n"+$("a1").value.slice(0,3500))}}]};return tabs(el,T,"proc")}
+function hz(el){el.innerHTML=`<div class=tb><button class=pri id=rn>Check now</button><button id=fx>Apply all recommended fixes</button><label><input type=checkbox id=rk> include risky ones</label><span id=sc style=color:var(--m)></span></div><div class="card sc"><table><tbody id=t></tbody></table></div><div class=tb style="margin:14px 0 8px"><button data-k=accounts>Account audit</button><button data-k=exposure>Remote access exposure</button><button data-k=defthreats>Defender threat history</button><button data-k=defupdate>Update Defender definitions</button><button data-k=bitlocker>BitLocker status</button><button data-k=blkey>BitLocker recovery key</button><button data-k=backups>Backup health</button><button data-k=creds>Saved credentials</button></div><div class=card><pre id=o class=sc style="min-height:70px"></pre></div><div class=card style="margin-top:14px"><pre id=jl class=sc style=height:110px></pre></div>`;
+let C=[];const run=async()=>{$("t").innerHTML="<tr><td>Checking (about 30 s)...";C=await api("seccheck");const k=C.filter(x=>x.ok!==null),p=k.filter(x=>x.ok).length;$("sc").textContent=p+" of "+k.length+" passed ("+Math.round(p/Math.max(1,k.length)*100)+"%)";$("t").innerHTML=C.map((x,i)=>`<tr><td>${x.ok===null?"&#9898;":x.ok?"&#9989;":"&#10060;"}<td>${E(x.n)}<td style=color:var(--m)>${E(x.d||(x.warn&&x.ok===false?x.warn:""))}<td>${x.ok===false&&x.fix?`<button onclick="HF(${i})">Fix</button>`:""}`).join("")};
+window.HF=async i=>{const x=C[i];if(!confirm("Apply this fix?"+(x.warn?"\n\nNote: "+x.warn:"")+"\n\nA restore point is created first, and you can undo it in Change History."))return;toast(await api("secfix",{id:x.id}));await waitJob();run()};
+$("fx").onclick=async()=>{const todo=C.filter(x=>x.ok===false&&x.fix&&($("rk").checked||!x.warn));if(!todo.length)return toast("Nothing to fix");if(!confirm("Apply "+todo.length+" fix(es)?\n"+todo.map(x=>"- "+x.n).join("\n")+"\n\nA restore point is created first."))return;for(const x of todo){try{await api("secfix",{id:x.id});await waitJob()}catch{}}toast("Done");run()};
+$("rn").onclick=run;el.querySelectorAll("[data-k]").forEach(b=>b.onclick=async()=>{$("o").textContent="Running...";$("o").textContent=await api("tools?k="+b.dataset.k)});run();return jl()}
+function nz(el){const T={
+fw:["Firewall rules",`<div class=tb><button class=pri id=a1>Audit inbound allow rules</button><span style=color:var(--m)>"WIDE OPEN" rules allow any program or port from anywhere. Needs Administrator and can take a minute or two.</span></div><pre id=o class=sc style="height:46vh"></pre>`,()=>{$("a1").onclick=async()=>{$("o").textContent="Auditing...";$("o").textContent=(await api("fwaudit")).join("\n")}}],
+log:["Firewall log",`<div class=tb><button id=a1>Turn on logging</button><button class=pri id=a2>Show blocked connections</button></div><pre id=o class=sc style="height:46vh"></pre>`,()=>{$("a1").onclick=async()=>{$("o").textContent=await api("fwlog?op=enable")};$("a2").onclick=async()=>{$("o").textContent=await api("fwlog?op=show")}}],
+twin:["Evil twin check",`<div class=tb><button class=pri id=a1>Check nearby Wi-Fi</button><span style=color:var(--m)>Looks for a network name offered with different security settings than the one you saved.</span></div><pre id=o></pre>`,()=>{$("a1").onclick=async()=>{$("o").textContent="Scanning...";$("o").textContent=(await api("eviltwin")).join("\n")}}],
+upnp:["UPnP ports",`<div class=tb><button class=pri id=a1>Show ports my router opened</button><span style=color:var(--m)>Apps can ask your router to open ports. Close any you don't recognise.</span></div><table><thead><tr><th>Port<th>Type<th>Opened for<th>Name<th></thead><tbody id=t></tbody></table><pre id=o></pre>`,()=>{const f=async b=>{try{const r=await api("upnp",b||{});$("o").textContent="";$("t").innerHTML=r.map((x,i)=>`<tr><td>${x.port}<td>${x.proto}<td class=mono>${x.ip}:${x.iport}<td>${E(x.desc)}<td><button onclick="UC(${i})">Close</button>`).join("")||"<tr><td colspan=5>No ports are open through UPnP.";window.UC=i=>{if(confirm("Close port "+r[i].port+"?"))f({op:"del",port:r[i].port,proto:r[i].proto})}}catch{$("o").textContent="The router didn't answer. UPnP may be off, which is the safest setting."}};$("a1").onclick=()=>f()}],
+dns:["DNS leak",`<div class=tb><button class=pri id=a1>Which DNS resolver am I really using?</button></div><pre id=o></pre>`,()=>{$("a1").onclick=async()=>{$("o").textContent="Testing...";$("o").textContent=await api("dnsleak")}}],
+bl:["Blocklist",`<div class=tb><input id=a1 class=mono style=flex:1 value="https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"><input id=a2 type=number value=30000 style=width:100px title="Maximum entries"><button class=pri id=a3>Import</button><button id=a4>Remove blocklist</button></div><div style=color:var(--m)>Blocks known ad, tracker and malware domains through the hosts file (needs Administrator, undo = Remove). A long list can slow DNS slightly. Your own hosts entries are untouched.</div><pre id=o style=margin-top:10px></pre>`,()=>{const st=async()=>{const r=await api("blocklist",{op:"status"});$("o").textContent=r.on?"Blocklist is on ("+r.n+" domains).":"Blocklist is off."};$("a3").onclick=async()=>{$("o").textContent="Downloading and writing...";const r=await api("blocklist",{op:"add",url:$("a1").value,max:+$("a2").value});$("o").textContent="Blocklist is on ("+r.n+" domains)."};$("a4").onclick=async()=>{await api("blocklist",{op:"remove"});st()};st()}],
+lan:["Risky devices",`<div class=tb><button class=pri id=a1>Scan my network</button><span style=color:var(--m)>Finds devices on your network with risky services exposed (Telnet, FTP, SMB, Remote Desktop, camera streams).</span></div><pre id=o class=sc style="height:40vh"></pre>`,()=>{$("a1").onclick=async()=>{$("o").textContent="Scanning (about half a minute)...";const r=await api("lanrisk");$("o").textContent=r.map(x=>x.ip+"  "+x.name+"\n   "+x.open.join("\n   ")).join("\n\n")||"No risky services found on your devices."}}],
+plain:["Unencrypted traffic",`<div class=tb><button class=pri id=a1>Check captured traffic</button><span style=color:var(--m)>Uses what Packet Capture has recorded. Start a capture first.</span></div><table><thead><tr><th>Protocol<th>Host<th>Packets</thead><tbody id=t></tbody></table>`,()=>{$("a1").onclick=async()=>{const r=await api("plaintext");$("t").innerHTML=r.map(x=>`<tr><td>${x.proto}<td class=mono>${x.host}<td>${x.n}`).join("")||"<tr><td colspan=3>No plain-text protocols seen in the capture."}}],
+can:["Canary ports",`<div class=tb><input id=a1 class=mono value="2222, 8081, 33890" style=flex:1><button class=pri id=a2>Start</button><button id=a3>Stop</button></div><div style=color:var(--m)>Opens fake services that alert you if anything touches them, a sign something is scanning your network. Windows may ask about the firewall.</div><pre id=o style=margin-top:10px></pre>`,poll=>{const f=async b=>{const r=await api("canary",b||{});$("o").textContent="Listening on: "+(r.ports.join(", ")||"nothing")+"\n\n"+r.log.join("\n")};$("a2").onclick=()=>f({op:"start",ports:$("a1").value.split(/[ ,]+/).filter(Boolean)});$("a3").onclick=()=>f({op:"stop"});f();poll(()=>f(),5000)}],
+roots:["Root certificates",`<div class=tb><button class=pri id=a1>List trusted root certificates</button><span style=color:var(--m)>CurrentUser entries are ones someone added for you. Check anything you don't recognise.</span></div><pre id=o class=sc style="height:46vh"></pre>`,()=>{$("a1").onclick=async()=>{$("o").textContent="Reading...";$("o").textContent=await api("tools?k=roots")}}]};return tabs(el,T,"fw")}
+function pv(el){const T={
+dash:["Privacy settings",`<div class=tb><button class=pri id=a1>Check</button><span style=color:var(--m)>Turning one off uses the Tweaks tool (with undo in Change History).</span></div><table><tbody id=t></tbody></table>`,()=>{const f=async()=>{const r=await api("privstate");$("t").innerHTML=r.map(x=>`<tr><td>${x.ok?"&#9989;":"&#10060;"}<td>${E(x.n)}<td style=color:var(--m)>${E(x.d)}<td>${!x.ok&&x.id?`<button onclick="PT('${x.id}')">Turn off</button>`:""}`).join("");window.PT=async id=>{await api("tweak",{keys:[id],undo:0});await waitJob();f()}};$("a1").onclick=f;f()}],
+trace:["Trace cleaner",`<div class=tb><button id=a1>Measure</button><button class=pri id=a2>Clean selected</button></div><div id=l></div><pre id=o></pre>`,()=>{$("a1").onclick=async()=>{const r=await api("tracescan");$("l").innerHTML=r.map(x=>`<label style="display:flex;gap:8px;margin:5px 0"><input type=checkbox class=tk value=${x.id}><span style=flex:1>${E(x.n)}</span><span class=mono>${x.s>=0?B(x.s):""}</span></label>`).join("")};$("a2").onclick=async()=>{const ids=[...document.querySelectorAll(".tk:checked")].map(c=>c.value);if(ids.length&&confirm("Clean "+ids.length+" item(s)? Close the browsers first for cookie files."))$("o").textContent=await api("traceclean",{ids})};$("a1").onclick()}],
+watch:["Camera, mic & USB",`<div class=tb><button class=pri id=a1>-</button><button id=a2>Clear</button><span style=color:var(--m)>Alerts when an app starts using the camera or microphone, or a USB drive is plugged in.</span></div><div id=now style=margin:8px 0></div><pre id=o></pre>`,poll=>{const f=async(op="get")=>{const r=await api("cmset",{op});$("a1").textContent=r.on?"Stop watching":"Start watching";$("a1").onclick=()=>f(r.on?"off":"on");$("now").innerHTML=r.now.length?"<b>In use right now:</b> "+r.now.map(E).join(", "):"<span style=color:var(--m)>Camera and microphone are not in use.</span>";$("o").textContent=r.log.join("\n")};$("a2").onclick=()=>f("clear");f();poll(()=>f(),4000)}],
+scrub:["Metadata scrubber",`<div class=tb><input id=a1 class=mono placeholder="A JPG photo or a Word/Excel/PowerPoint file" style=flex:1><button class=pri id=a2>Remove metadata</button></div><div style=color:var(--m)>Saves a cleaned copy next to the original and leaves the original untouched. Removes location, camera and author details.</div><pre id=o style=margin-top:10px></pre>`,()=>{$("a2").onclick=async()=>{$("o").textContent=await api("scrub",{path:$("a1").value.trim().replace(/^"|"$/g,"")})}}],
+dest:["Where apps connect",`<div class=tb><button class=pri id=a1>Show</button><span style=color:var(--m)>Servers each app has talked to. Turn on "New outbound connections" in Watchers to build this list.</span></div><table><thead><tr><th>App<th>Servers<th>Addresses</thead><tbody id=t></tbody></table>`,()=>{$("a1").onclick=async()=>{const r=await api("dest");$("t").innerHTML=r.map(x=>`<tr><td>${E(x.app)}<td>${x.ips.length}<td class=mono style=word-break:break-all>${x.ips.slice(0,8).join(", ")}${x.ips.length>8?" ...":""}`).join("")||"<tr><td colspan=3>Nothing recorded yet."}}],
+list:["Checklists",`<div class=grid style="grid-template-columns:1fr 1fr"><div><b>Before selling or resetting this PC</b>${["Back up your files","Sign out of Microsoft, Google, Steam and other accounts","Deactivate paid software licences","Remove saved Wi-Fi networks and credentials","Turn on BitLocker or wipe free space","Reset Windows (Settings, Recovery) and choose to remove everything","Check the Recycle Bin and Downloads are empty"].map(x=>`<label style="display:flex;gap:8px;margin:6px 0"><input type=checkbox> ${x}</label>`).join("")}</div><div><b>Browser hardening</b>${["Keep the browser on automatic updates","Use a password manager instead of the browser's saved passwords","Review installed extensions and remove unused ones","Turn on Safe Browsing or SmartScreen","Block third-party cookies","Turn off site notifications you don't need","Use HTTPS-only mode"].map(x=>`<label style="display:flex;gap:8px;margin:6px 0"><input type=checkbox> ${x}</label>`).join("")}</div></div>`,()=>{}]};return tabs(el,T,"dash")}
+const b64=a=>{let s="";const u=new Uint8Array(a);for(let i=0;i<u.length;i+=8192)s+=String.fromCharCode.apply(null,u.subarray(i,i+8192));return btoa(s)},ub64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+async function vkey(pw,salt){const k=await crypto.subtle.importKey("raw",new TextEncoder().encode(pw),"PBKDF2",false,["deriveKey"]);return crypto.subtle.deriveKey({name:"PBKDF2",salt,iterations:250000,hash:"SHA-256"},k,{name:"AES-GCM",length:256},false,["encrypt","decrypt"])}
+async function vseal(key,salt,obj){const iv=crypto.getRandomValues(new Uint8Array(12)),ct=await crypto.subtle.encrypt({name:"AES-GCM",iv},key,new TextEncoder().encode(JSON.stringify(obj)));return{v:1,salt:b64(salt),iv:b64(iv),ct:b64(ct)}}
+async function vopen(key,blob){return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:ub64(blob.iv)},key,ub64(blob.ct))))}
+async function totp(secret,step=30,dig=6){const A="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",s=secret.replace(/[\s=-]/g,"").toUpperCase();let bits="";for(const c of s){const v=A.indexOf(c);if(v<0)throw 0;bits+=v.toString(2).padStart(5,"0")}const by=new Uint8Array(Math.floor(bits.length/8));for(let i=0;i<by.length;i++)by[i]=parseInt(bits.substr(i*8,8),2);const k=await crypto.subtle.importKey("raw",by,{name:"HMAC",hash:"SHA-1"},false,["sign"]);let c=Math.floor(Date.now()/1000/step);const m=new Uint8Array(8);for(let i=7;i>=0;i--){m[i]=c&255;c=Math.floor(c/256)}const h=new Uint8Array(await crypto.subtle.sign("HMAC",k,m)),o=h[19]&15,n=((h[o]&127)<<24|h[o+1]<<16|h[o+2]<<8|h[o+3])%10**dig;return String(n).padStart(dig,"0")}
+const pwStrength=p=>{let pool=0;if(/[a-z]/.test(p))pool+=26;if(/[A-Z]/.test(p))pool+=26;if(/\d/.test(p))pool+=10;if(/[^\w]/.test(p))pool+=32;const bits=p.length*Math.log2(Math.max(pool,2));return bits<40?["Weak","#f87171"]:bits<60?["OK","#fbbf24"]:["Strong","#34d399"]};
+function vt(el){let S={blob:null,key:null,salt:null,items:[]},idle=Date.now(),tt=0;const gen=()=>{const c="abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*?";return[...crypto.getRandomValues(new Uint32Array(20))].map(x=>c[x%c.length]).join("")};
+const seal=async()=>{S.blob=await vseal(S.key,S.salt,{items:S.items});await api("vault",{op:"set",blob:S.blob})},lockNow=()=>{S.key=null;S.items=[];clearInterval(tt);draw()};
+const copy=(t,m)=>{navigator.clipboard.writeText(t).then(()=>{toast(m,"Cleared from the clipboard in 20 seconds");setTimeout(()=>navigator.clipboard.writeText(" ").catch(()=>0),20000)}).catch(()=>toast("Copy failed"))};
+const form=i=>{const x=i>=0?S.items[i]:{n:"",u:"",pw:"",s:"",notes:""};$("fm").style.display="";$("fm").innerHTML=`<div class=grid style="grid-template-columns:1fr 1fr"><input id=f1 placeholder="Name (site or app)"><input id=f2 placeholder="User name"><input id=f3 type=password placeholder=Password><input id=f4 placeholder="2FA secret (optional)" class=mono></div><input id=f5 placeholder=Notes style=width:100%><div class=tb style="margin-top:10px"><button class=pri id=fs>Save</button><button id=fg>Generate password</button><button id=fc>Cancel</button></div>`;$("f1").value=x.n;$("f2").value=x.u;$("f3").value=x.pw;$("f4").value=x.s;$("f5").value=x.notes;
+$("fg").onclick=()=>{$("f3").type="text";$("f3").value=gen()};$("fc").onclick=()=>{$("fm").style.display="none"};$("fs").onclick=async()=>{const it={n:$("f1").value.trim(),u:$("f2").value,pw:$("f3").value,s:$("f4").value.trim(),notes:$("f5").value};if(!it.n)return toast("Give it a name");if(it.s){try{await totp(it.s)}catch{return toast("That 2FA secret isn't valid (it should be letters and numbers from the setup page)")}}if(i>=0)S.items[i]=it;else S.items.push(it);await seal();draw()}};
+function draw(){clearInterval(tt);
+if(!S.blob&&!S.key){el.innerHTML=`<div class=card style=max-width:460px><b>Create your vault</b><div style="color:var(--m);margin:8px 0">Passwords are encrypted with AES-256 on this PC using your master password. There is no recovery: if you forget it, the vault can't be opened.</div><input id=m1 type=password placeholder="Master password (12+ characters)" style=width:100%><input id=m2 type=password placeholder="Repeat it" style="width:100%;margin-top:8px"><div class=tb style="margin-top:12px"><button class=pri id=mk>Create vault</button></div></div>`;$("mk").onclick=async()=>{const a=$("m1").value;if(a.length<12||a!=$("m2").value)return toast("Use 12+ characters and repeat it exactly");S.salt=crypto.getRandomValues(new Uint8Array(16));S.key=await vkey(a,S.salt);S.items=[];await seal();idle=Date.now();draw()};return}
+if(!S.key){el.innerHTML=`<div class=card style=max-width:420px><b>Vault locked</b><input id=m1 type=password placeholder="Master password" style="width:100%;margin:12px 0"><button class=pri id=uk>Unlock</button></div>`;const u=async()=>{try{const salt=ub64(S.blob.salt),k=await vkey($("m1").value,salt),d=await vopen(k,S.blob);S.key=k;S.salt=salt;S.items=d.items;idle=Date.now();draw()}catch{toast("Wrong password")}};$("uk").onclick=u;$("m1").onkeydown=e=>{if(e.key=="Enter")u()};$("m1").focus();return}
+const re={};S.items.forEach(x=>{if(x.pw)re[x.pw]=(re[x.pw]||0)+1});
+el.innerHTML=`<div class=tb><button class=pri id=ad>Add entry</button><button id=ge>Generate password</button><button id=lk>Lock now</button><span style=color:var(--m)>Locks itself after 5 minutes. Copied passwords are cleared after 20 seconds.</span></div><div class=card id=fm style=display:none></div><div class="card sc"><table><thead><tr><th>Name<th>User<th>Strength<th>2FA code<th></thead><tbody id=t></tbody></table></div><pre id=go3></pre>`;
+$("t").innerHTML=S.items.map((x,i)=>{const q=pwStrength(x.pw||"");return`<tr><td>${E(x.n)}<td>${E(x.u||"")}<td><span style="color:${q[1]}">${q[0]}</span>${re[x.pw]>1?` <span class=chip style="background:rgba(245,158,11,.15);color:#fbbf24">reused</span>`:""}<td class=mono id=c${i}>${x.s?"...":""}<td><button onclick="VC(${i},'u')">User</button> <button onclick="VC(${i},'p')">Password</button> <button onclick="VB(${i})">Breach?</button> <button onclick="VE(${i})">Edit</button> <button onclick="VD(${i})">Delete</button>`}).join("")||"<tr><td colspan=5>No entries yet.";
+window.VC=(i,k)=>copy(k=="u"?S.items[i].u:S.items[i].pw,k=="u"?"User name copied":"Password copied");window.VE=i=>form(i);window.VD=async i=>{if(confirm("Delete "+S.items[i].n+"?")){S.items.splice(i,1);await seal();draw()}};
+window.VB=async i=>{try{const n=await pwned(S.items[i].pw||"");$("go3").textContent=S.items[i].n+": "+(n?"this password appears in "+n.toLocaleString()+" known breaches. Change it.":"not found in known breaches.")}catch{$("go3").textContent="Couldn't reach the breach database."}};
+$("ad").onclick=()=>form(-1);$("ge").onclick=()=>{$("go3").textContent=gen()};$("lk").onclick=lockNow;el.onclick=()=>{idle=Date.now()};
+tt=setInterval(async()=>{if(Date.now()-idle>300000)return lockNow();for(let i=0;i<S.items.length;i++){const e=$("c"+i);if(e&&S.items[i].s){try{const c=await totp(S.items[i].s);e.textContent=c.slice(0,3)+" "+c.slice(3)+" ("+(30-Math.floor(Date.now()/1000)%30)+"s)"}catch{e.textContent="bad secret"}}}},1000)}
+api("vault").then(r=>{S.blob=r.blob;draw()});return()=>{clearInterval(tt);S={blob:null,key:null,salt:null,items:[]}}}
+function xe(el){el.innerHTML=`<div class=tb><select id=rg><option value=60>Last hour<option value=1440 selected>Last 24 hours<option value=10080>Last 7 days</select><button class=pri id=r>Refresh</button><button id=mon>-</button><button id=au>Turn on recommended auditing</button><button id=vs>Weekly summary (Vision)</button></div><div style="color:var(--m);margin-bottom:8px">Failed sign-ins, new accounts, group changes, new services and tasks, cleared logs and Defender detections. Needs Administrator to read the Security log.</div><div class="card sc"><table><thead><tr><th>Time<th>What<th>Details</thead><tbody id=t></tbody></table></div><div id=nw style=margin-top:12px></div><pre id=o style=margin-top:10px></pre>`;
+const f=async()=>{$("t").innerHTML="<tr><td colspan=3>Reading the logs...";const r=await api("xe?m="+$("rg").value);$("t").innerHTML=r.map(x=>`<tr><td class=mono>${x.t}<td style="color:${[4625,1102,1116,1117].includes(x.id)?"#f87171":"inherit"}">${E(x.w)}<td style=color:var(--m)>${E(x.m)}`).join("")||"<tr><td colspan=3>No events in that time."},m=async(op="get")=>{const r=await api("xeset",{op});$("mon").textContent=r.on?"Stop live monitor":"Start live monitor";$("mon").onclick=()=>m(r.on?"off":"on");$("nw").innerHTML=r.new.map(x=>`<div>&#9888; ${x.t} ${E(x.w)}: ${E(x.m)}</div>`).join("")};
+$("r").onclick=f;$("rg").onchange=f;$("au").onclick=async()=>{if(confirm("Turn on auditing for sign-ins, accounts, groups, scheduled tasks and policy changes?"))$("o").textContent=await api("xeaudit")};$("vs").onclick=async()=>{$("o").textContent="Vision is writing (can take a minute)...";$("o").textContent=await api("vsec",{send:false,model:LS("mdl","llama3.2:3b")})};f();m();const t=setInterval(()=>m().catch(()=>0),15000);return()=>clearInterval(t)}
 const V={ov:{t:"Overview & Health",ic:"▦",d:"Live CPU, RAM, storage, battery"},
-cs:{t:"Code Studio",ic:"💻",d:"Built-in IDE: edit, run, build, debug, Git, packages, compilers",r:studioUI},
 dg:{t:"Device Diagnostics",ic:"🩺",d:"Heat, fans, GPU, disks, battery",r:diag},
 tm:{t:"Task Manager",ic:"📋",d:"See and end running processes",r:tm},
 tr:{t:"Terminal",ic:"⌨",d:"Built-in command prompt",r:term},
@@ -3543,7 +3086,7 @@ fl:{t:"Files",ic:"📁",d:"Browse, search and edit files",r:files},
 ap:{t:"App Installer",ic:"📦",d:"Batch install essentials via winget",r:apps},
 mt:{t:"Network & Maintenance",ic:"🔧",d:"Flush DNS, reset Winsock, SFC, DISM",r:maint},
 rm:{t:"RAM Cleaner",ic:"🧹",d:"End heavy apps to free memory",r:rm},
-nt:{t:"Network Tools",ic:"🌐",d:"Ping, latency, traceroute, DNS, MTU, website check, ports, speed",r:nt},
+nt:{t:"Network Tools",ic:"🌐",d:"Ping, traceroute, DNS, ports, speed",r:nt},
 rp:{t:"System Reports",ic:"📊",d:"Startup, services, errors, drivers, cleanup",r:rp},
 ai:{t:"Vision AI",ic:"🤖",d:"Chat with a local model",r:ai},
 db:{t:"Tweaks & Privacy",ic:"🛡",d:"Telemetry, ads, taskbar and Explorer tweaks",r:dbl},
@@ -3592,7 +3135,13 @@ gl:{t:"Game Library",ic:"🎮",d:"Steam and Epic games with sizes and launch",r:
 io:{t:"Input Device Tests",ic:"⌨",d:"Camera, microphone, keyboard and mouse tests",r:io},
 sr:{t:"Stress Test",ic:"🔥",d:"CPU and RAM stress with live temperature",r:sr},
 om:{t:"Vision Models",ic:"🧠",d:"Download and manage local AI models",r:om},
-hd:{t:"Hand Shortcuts",ic:"✋",d:"Trigger actions from your hand tracking app",r:hd}};
+hd:{t:"Hand Shortcuts",ic:"✋",d:"Trigger actions from your hand tracking app",r:hd},
+th:{t:"Threat Hunter",ic:"🕵",d:"Fake processes, persistence, file checks, quarantine, sandbox",r:th},
+hz:{t:"Hardening",ic:"🔒",d:"Security score, one-click fixes with undo, account audit",r:hz},
+nz:{t:"Network Security",ic:"🕸",d:"Firewall audit, evil twin, UPnP, DNS leak, blocklist, canary ports",r:nz},
+pv:{t:"Privacy",ic:"🙈",d:"Privacy settings, trace cleaner, camera and mic alerts, scrubber",r:pv},
+vt:{t:"Vault & 2FA",ic:"🔑",d:"Encrypted password vault with 2FA codes and breach check",r:vt},
+xe:{t:"Security Events",ic:"🚨",d:"Failed logins, new accounts and services, Defender detections",r:xe}};
 
 /* ================= v7 shell: Fluent dashboard ================= */
 const LS=(k,d)=>{try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v)}catch{return d}},SVL=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
@@ -3600,16 +3149,40 @@ const icons=()=>{try{window.lucide&&lucide.createIcons()}catch{}},ico=(n,e,c="")
 const ACC={sky:"56,189,248",cyan:"34,211,238",amber:"251,191,36",emerald:"52,211,153",indigo:"129,140,248",violet:"167,139,250",fuchsia:"232,121,249",slate:"148,163,184"};
 const ACCENTS={sky:["Sky Blue","#38bdf8"],indigo:["Fluent Indigo","#818cf8"],emerald:["Emerald","#34d399"],rose:["Cyber Rose","#f472b6"],amber:["Solar Amber","#fb923c"],violet:["Electric Violet","#a78bfa"]};
 const THEMES=[["Mica Dark","moon","","☾"],["Midnight OLED","sparkles","midnight-theme","✦"],["Acrylic Slate","layers","slate-theme","▤"],["Fluent Light","sun","light-theme","☀"]];
-const CATS=[["system","System","sky","dg hs tm rm sm sv pw dk rp mt db ia bl wu sc ch sk ev"],["network","Network","cyan","pc dv mp nw cn wf wx bt ds dn fw nt ni up px"],["files","Files & Disk","amber","fl da rb ft us cf"],["security","Tools & Security","emerald","tl sx wa cb"],["dev","Developer","indigo","cs tr en lc pg dt"],["hw","Hardware & Games","violet","gp se ct vx gl io sr"],["ai","AI","fuchsia","ai om hd"],["setup","Setup","slate","ap su st"]].map(([id,t,a,k])=>({id,t,a,ks:k.split(" ")}));
-const IC={cs:["code-2","IDE"],dg:["stethoscope","Live"],hs:["chart-line"],tm:["activity","Interactive"],rm:["sparkles"],sm:["toggle-right"],sv:["cog"],pw:["zap"],dk:["disc"],rp:["file-bar-chart-2"],mt:["wrench"],db:["sliders-horizontal"],pc:["radar","Live"],dv:["network"],mp:["map-pin"],nw:["eye"],cn:["arrow-up-down"],wf:["wifi"],wx:["radio"],bt:["bluetooth"],ds:["share-2"],dn:["server","Admin"],fw:["flame","Admin"],nt:["globe"],ni:["compass"],up:["timer"],fl:["folder-open"],da:["pie-chart"],rb:["trash-2"],ft:["file-search"],us:["usb"],tl:["shield-check"],wa:["scan-eye"],cb:["clipboard-list"],tr:["terminal"],en:["binary"],lc:["rocket"],pg:["puzzle",".py"],gp:["gamepad-2","Live"],se:["thermometer"],ai:["bot"],ap:["package-plus"],su:["settings-2"],st:["sliders"],ia:["app-window"],bl:["eraser"],wu:["cloud-download"],px:["route"],ct:["monitor-play"],vx:["volume-2"],sc:["clipboard-check"],ch:["history"],sk:["calendar-clock"],sx:["shield-alert"],cf:["copy-check"],ev:["variable"],dt:["braces"],gl:["library"],io:["keyboard"],sr:["thermometer-sun"],om:["brain"],hd:["hand"]};
+const CATS=[["system","System","sky","dg hs tm rm sm sv pw dk rp mt db ia bl wu sc ch sk ev"],["network","Network","cyan","pc dv mp nw cn wf wx bt ds dn fw nt ni up px"],["files","Files & Disk","amber","fl da rb ft us cf"],["security","Tools & Security","emerald","tl sx th hz nz pv vt xe wa cb"],["dev","Developer","indigo","tr en lc pg dt"],["hw","Hardware & Games","violet","gp se ct vx gl io sr"],["ai","AI","fuchsia","ai om hd"],["setup","Setup","slate","ap su st"]].map(([id,t,a,k])=>({id,t,a,ks:k.split(" ")}));
+const IC={dg:["stethoscope","Live"],hs:["chart-line"],tm:["activity","Interactive"],rm:["sparkles"],sm:["toggle-right"],sv:["cog"],pw:["zap"],dk:["disc"],rp:["file-bar-chart-2"],mt:["wrench"],db:["sliders-horizontal"],pc:["radar","Live"],dv:["network"],mp:["map-pin"],nw:["eye"],cn:["arrow-up-down"],wf:["wifi"],wx:["radio"],bt:["bluetooth"],ds:["share-2"],dn:["server","Admin"],fw:["flame","Admin"],nt:["globe"],ni:["compass"],up:["timer"],fl:["folder-open"],da:["pie-chart"],rb:["trash-2"],ft:["file-search"],us:["usb"],tl:["shield-check"],wa:["scan-eye"],cb:["clipboard-list"],tr:["terminal"],en:["binary"],lc:["rocket"],pg:["puzzle",".py"],gp:["gamepad-2","Live"],se:["thermometer"],ai:["bot"],ap:["package-plus"],su:["settings-2"],st:["sliders"],ia:["app-window"],bl:["eraser"],wu:["cloud-download"],px:["route"],ct:["monitor-play"],vx:["volume-2"],sc:["clipboard-check"],ch:["history"],sk:["calendar-clock"],sx:["shield-alert"],cf:["copy-check"],ev:["variable"],dt:["braces"],gl:["library"],io:["keyboard"],sr:["thermometer-sun"],om:["brain"],hd:["hand"],th:["scan-search"],hz:["lock-keyhole"],nz:["shield-ellipsis"],pv:["eye-off"],vt:["key-round"],xe:["siren"]};
 const catOf=k=>CATS.find(c=>c.ks.includes(k)),NMOD=Object.keys(IC).length;
 const ibox=(k,s="")=>`<div class="ib ${s}" style="--cc:${ACC[catOf(k).a]}">${ico(IC[k][0],V[k].ic)}</div>`;
 let FAVS=(LS("fav",null)||["tm","tr","dn","gp","ai"]).filter(k=>IC[k]),REC=LS("rec",["tm","tr","st"]).filter(k=>IC[k]),catF="all",den=LS("den","comfortable"),vm=LS("vm","categorized"),Q="",curK="ov",cl=null,NAT=[],gameOn=false,planName="Balanced",c4m=null,lastN=null,LST=null;
-const OPEN=new Set();let OFFM=new Set();const active=k=>!OFFM.has(k),LITE_OFF="pc wx cb db sm sv fw bl wu px rm tr ap dn wa pg lc ds nw ia cf ev cs".split(" ");
+const OPEN=new Set();let OFFM=new Set();const active=k=>!OFFM.has(k),LITE_OFF="pc wx cb db sm sv fw bl wu px rm tr ap dn wa pg lc ds nw ia cf ev".split(" ");
 function toast(t,s=""){const d=document.createElement("div");d.className="toast";d.innerHTML=`<div class="ib sm">${ico("bell-ring","🔔")}</div><div style=min-width:0><b>${E(t)}</b>${s?`<div class=sub>${E(s)}</div>`:""}</div>`;$("xToasts").appendChild(d);icons();requestAnimationFrame(()=>d.classList.add("in"));setTimeout(()=>{d.classList.remove("in");setTimeout(()=>d.remove(),250)},Math.max(3200,(t+s).length*45))}
 window.alert=m=>toast(String(m).slice(0,400));
 function setTheme(i){i=(i+THEMES.length)%THEMES.length;SVL("theme",i);const t=THEMES[i];document.documentElement.className=t[2];$("xThemeL").textContent=t[0];$("xThemeI").innerHTML=ico(t[1],t[3]);icons()}
-function applyAccent(h){const n=parseInt(h.slice(1),16),r=document.documentElement.style;r.setProperty("--accent-hex",h);r.setProperty("--accent-rgb",[n>>16&255,n>>8&255,n&255].join(","));SVL("acc",h)}
+function applyAccent(h){const n=parseInt(h.slice(1),16),r=document.documentElement.style,R_=n>>16&255,G_=n>>8&255,B_=n&255;r.setProperty("--accent-hex",h);r.setProperty("--accent-rgb",[R_,G_,B_].join(","));
+const rr=R_/255,gg=G_/255,bb=B_/255,mx=Math.max(rr,gg,bb),mn=Math.min(rr,gg,bb),d=mx-mn,l=(mx+mn)/2;let hh=0;if(d){hh=mx==rr?((gg-bb)/d)%6:mx==gg?(bb-rr)/d+2:(rr-gg)/d+4;hh=(hh*60+360)%360}
+const sat=d?d/(1-Math.abs(2*l-1)):0;r.setProperty("--accent2",look().acc2||`hsl(${Math.round((hh+40)%360)},${Math.round(Math.max(sat,.55)*100)}%,${Math.round(Math.min(Math.max(l,.5),.66)*100)}%)`);SVL("acc",h)}
+const LOOK0={radius:16,blur:24,glow:.5,shine:.07,cardop:.72,font:"seg",grad:true,anim:true,bg:"none",bgimg:"",bgdim:.35,bgblur:0,hdr:"normal",title:"Windows 11 Toolbox",sub:"Network, system & file tools in one place",sbw:256,cards:"glass",tel:true,dockOn:true,pills:true,dock:[0,1,2,3,4],den:"comfortable",acc2:"",logo:{kind:"win11",icon:"shield-check",emoji:"🛡",img:"",bg:"accent",color:"#2563eb",shape:"round",size:36}};
+const FONTS={seg:"'Segoe UI Variable','Segoe UI',Inter,system-ui,sans-serif",inter:"Inter,'Segoe UI',system-ui,sans-serif",sys:"system-ui,-apple-system,'Segoe UI',sans-serif",mono:"'JetBrains Mono',Consolas,monospace",serif:"Georgia,'Times New Roman',serif"};
+const BGS={aurora:"linear-gradient(120deg,#0f2027,#203a43,#2c5364,#1d976c,#0f2027)",sunset:"linear-gradient(120deg,#2b1055,#7597de,#d53369,#cbad6d,#2b1055)",ocean:"linear-gradient(120deg,#000428,#004e92,#0a7ea4,#000428)",forest:"linear-gradient(120deg,#0b1f14,#134e2a,#2d6a4f,#0b1f14)",violet:"linear-gradient(120deg,#1a0b2e,#4b1d7a,#8e44ad,#1a0b2e)",mono:"linear-gradient(120deg,#0a0a0a,#262626,#0a0a0a)"};
+const LOGO_ICONS=[["shield-check","🛡"],["rocket","🚀"],["zap","⚡"],["terminal","⌨"],["cpu","▣"],["flame","🔥"],["bot","🤖"],["wrench","🔧"],["layout-dashboard","▦"],["atom","⚛"],["gem","💎"],["ghost","👻"],["skull","💀"],["heart","❤"],["star","★"],["crown","👑"]];
+const look=()=>{const p=LS("look",{});return{...LOOK0,...p,logo:{...LOOK0.logo,...(p.logo||{})}}};
+function setLook(p){const o=look(),l={...o,...p};if(p.logo)l.logo={...o.logo,...p.logo};if(p.den)den=p.den;SVL("look",l);if("acc2" in p)applyAccent(LS("acc","#38bdf8"));applyLook()}
+function applyLook(){const l=look(),r=document.documentElement.style,c=document.body.classList;den=l.den;r.setProperty("--r",l.radius+"px");r.setProperty("--blur",l.blur+"px");r.setProperty("--glow",l.glow);r.setProperty("--shine",l.shine);r.setProperty("--cardop",l.cardop);r.setProperty("--sbw",l.sbw+"px");r.setProperty("--font",FONTS[l.font]||FONTS.seg);
+c.toggle("gbtn",!!l.grad);c.toggle("no-anim",!l.anim);c.toggle("hdr-compact",l.hdr=="compact");c.toggle("cs-solid",l.cards=="solid");c.toggle("cs-outline",l.cards=="outline");
+const bg=$("xBg");bg.className=l.anim&&BGS[l.bg]?"anim":"";bg.style.cssText=l.bg=="image"&&l.bgimg?`background-image:linear-gradient(rgba(0,0,0,${l.bgdim}),rgba(0,0,0,${l.bgdim})),url(${l.bgimg});filter:blur(${l.bgblur}px)`:BGS[l.bg]?`background-image:${BGS[l.bg]};opacity:.92`:"";
+const h=$("xHome");h.classList.toggle("hide-tel",!l.tel);h.classList.toggle("hide-dock",!l.dockOn);h.classList.toggle("hide-pills",!l.pills);document.title=l.title;$("xTitle").textContent=l.title;$("xSub").textContent=l.sub;$("xSub").style.display=l.sub?"":"none";renderLogo();renderDock();if(curK=="ov")renderGrid()}
+function renderLogo(){const g=look().logo,e=$("xLogo"),z=g.size||36;e.style.cssText=`width:${z}px;height:${z}px;border-radius:${g.shape=="circle"?"50%":g.shape=="square"?"4px":"12px"};background:${g.bg=="accent"?"linear-gradient(135deg,var(--accent-hex),var(--accent2))":g.bg=="solid"?g.color:"transparent"};display:${g.kind=="none"?"none":""}`;
+const w=g.kind=="win11"||g.kind=="win10";e.className="logo"+(w?" wl":"")+(g.kind=="win10"?" w10":"");
+e.innerHTML=w?"<i></i><i></i><i></i><i></i>":g.kind=="icon"?ico(g.icon,(LOGO_ICONS.find(x=>x[0]==g.icon)||[0,"★"])[1]):g.kind=="emoji"?`<span style="font-size:${Math.round(z*.52)}px;line-height:1;color:#fff">${E(g.emoji)}</span>`:g.kind=="image"&&g.img?`<img src="${g.img}" style="width:100%;height:100%;object-fit:cover">`:"";icons()}
+function renderDock(){const sel=look().dock;$("xDock").innerHTML=DOCK.map((d,i)=>sel.includes(i)?`<button style="--cc:${d[2]}" data-i="${i}"><span style="color:${d[2]};display:grid">${ico(d[1],d[3])}</span><span ${d[5]?`id=${d[5]}`:""}>${d[0]}</span></button>`:"").join("");$("xDock").querySelectorAll("button").forEach(b=>b.onclick=()=>{const d=DOCK[+b.dataset.i];macro(d[0],d[4])});icons();if(window.__booted)planSync()}
+const WIN=()=>window.pywebview&&window.pywebview.api;let winMax=false,winPin=false;
+const WICO={max:'<svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1.2"/></svg>',res:'<svg viewBox="0 0 12 12"><rect x="2" y="3.6" width="6.4" height="6.4" rx="1"/><path d="M4 3.6V2.4A.9.9 0 0 1 4.9 1.5h4.7a.9.9 0 0 1 .9.9v4.7a.9.9 0 0 1-.9.9H8.4"/></svg>'};
+function wcInit(){const f=!!WIN()&&!window.__NATIVE;document.querySelectorAll("#xWc .frame").forEach(b=>b.style.display=f?"":"none")}
+function wcBind(){$("xWcMin").onclick=()=>WIN()&&WIN().minimize();$("xWcMax").onclick=async()=>{if(!WIN())return;try{winMax=await WIN().maximize();$("xWcMax").innerHTML=winMax?WICO.res:WICO.max;$("xWcMax").title=winMax?"Restore":"Maximize"}catch{}};
+$("xWcFs").onclick=async()=>{if(WIN()){try{await WIN().fullscreen();return}catch{}}document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen().catch(()=>0)};
+$("xWcPin").onclick=async()=>{if(!WIN())return;winPin=!winPin;try{await WIN().pin(winPin)}catch{}$("xWcPin").classList.toggle("on",winPin)};$("xWcX").onclick=()=>WIN()?WIN().close():window.close();$("xDrag").ondblclick=()=>{if(!window.__NATIVE)$("xWcMax").onclick()};wcInit()}
+function tabs(el,TL,first){let tm=0;el.innerHTML=`<div class=tb>${Object.entries(TL).map(([k,v])=>`<button data-t=${k}>${v[0]}</button>`).join("")}</div><div class=card id=tp></div>`;const clr=()=>{if(tm){clearInterval(tm);tm=0}},show=k=>{clr();el.querySelectorAll("[data-t]").forEach(b=>b.classList.toggle("pri",b.dataset.t==k));$("tp").innerHTML=TL[k][1];TL[k][2]((f,ms)=>{clr();tm=setInterval(()=>f().catch?.(()=>0),ms)})};el.querySelectorAll("[data-t]").forEach(b=>b.onclick=()=>show(b.dataset.t));show(first);return clr}
+const PSR=[[/invoke-expression|\biex\b/i,"Runs text as code (Invoke-Expression)","high"],[/downloadstring|downloadfile|invoke-webrequest|\biwr\b|start-bitstransfer|\bcurl\s|\bwget\s/i,"Downloads something from the internet","high"],[/-enc(odedcommand)?\s|frombase64string/i,"Hidden or encoded commands (Base64)","high"],[/-windowstyle\s+hidden|-w\s+hidden/i,"Runs hidden","med"],[/-executionpolicy\s+bypass|-ep\s+bypass/i,"Bypasses the execution policy","med"],[/add-mppreference.*exclusion|set-mppreference.*-disable/i,"Weakens Windows Defender","high"],[/schtasks\s+\/create|register-scheduledtask|new-scheduledtask/i,"Creates a scheduled task (persistence)","med"],[/currentversion\\run|reg(\.exe)?\s+add.*\\run/i,"Adds itself to startup","high"],[/new-object\s+(system\.)?net\.webclient/i,"Uses a web client","med"],[/net\s+user.*\/add|new-localuser|add-localgroupmember/i,"Creates users or changes the admin group","high"],[/remove-item.*-recurse.*-force|\brm\s+-r|del\s+\/s/i,"Deletes files recursively","med"],[/vssadmin.*delete|wbadmin.*delete|bcdedit.*recoveryenabled/i,"Deletes backups (ransomware behaviour)","high"],[/mimikatz|sekurlsa|lsass/i,"Credential theft tooling","high"],[/\[reflection\.assembly\]::load|add-type\s+-typedefinition|virtualalloc/i,"Loads code in memory","high"],[/https?:\/\/\d+\.\d+\.\d+\.\d+/i,"Connects to a raw IP address","med"]];
 const spk=(a,c)=>{const p=a.map((v,i)=>`${(i*80/Math.max(1,a.length-1)).toFixed(1)},${(18-Math.min(100,v)*.17).toFixed(1)}`).join(" ");return `<polygon fill="${c}" opacity=.18 points="0,20 ${p} 80,20"/><polyline fill=none stroke="${c}" stroke-width=1.75 stroke-linecap=round stroke-linejoin=round points="${p}"/>`};
 const tcard=(id,lab,ic,em,col,g,extra="")=>`<div class=tcard onclick="go('${g}')" style="--cc:${col}"><div class=r1><div><div class=lb><span id=x${id}L>${lab}</span>${extra}</div><div class=vv><b id=x${id}V>-</b><span id=x${id}B class=mono></span></div></div><div class=ib>${ico(ic,em)}</div></div><div class=pb><i id=x${id}Bar></i></div><div class=r3><span id=x${id}S></span><svg id=x${id}Sp class=spk viewBox="0 0 80 20"></svg></div></div>`;
 const DOCK=[["Flush DNS Cache","refresh-cw","#22d3ee","⟳",()=>jobMacro("dns")],["Toggle Game Mode","gamepad-2","#a78bfa","🎮",()=>gameToggle(),"xGameT"],["Restart Explorer","rotate-ccw","#38bdf8","↻",()=>jobMacro("explorer")],["Create Restore Point","shield-plus","#34d399","🛡",()=>jobMacro("restore")],["Clean Temp Files","sparkles","#fbbf24","✨",()=>cleanTemp()]];
@@ -3659,10 +3232,9 @@ $("xCmdRes").innerHTML=cmdM.length?cmdM.slice(0,12).map((k,i)=>`<button class="c
 const gsearch=()=>{window.open("https://www.google.com/search?q="+encodeURIComponent($("xCmdIn").value.trim()||"Windows 11 Toolbox"));closeCmd()};
 
 /* ---- boot ---- */
-applyAccent(LS("acc","#38bdf8"));setTheme(LS("theme",0));document.body.style.zoom=LS("zm",100)/100;if(LS("hc",0))document.body.classList.add("hc");
+applyAccent(LS("acc","#38bdf8"));setTheme(LS("theme",0));applyLook();wcBind();window.addEventListener("pywebviewready",wcInit);window.__booted=true;document.body.style.zoom=LS("zm",100)/100;if(LS("hc",0))document.body.classList.add("hc");
 $("xHero").innerHTML=tcard("cpu","CPU Utilization","cpu","▣","56,189,248","tm")+tcard("mem","Memory","memory-stick","▤","129,140,248","rm",`<button class=mini onclick="trimRam(event)" title="Release unused memory from running apps">Trim RAM</button>`)+tcard("dsk","Storage (system drive)","hard-drive","◉","34,211,238","da")+tcard("c4","Battery","battery-charging","⚡","52,211,153","gp",`<button class=mini onclick="event.stopPropagation();c4m=c4m=='gpu'?'bat':'gpu';drawC4()">Switch</button>`);
-$("xDock").innerHTML=DOCK.map(d=>`<button style="--cc:${d[2]}" data-i="${DOCK.indexOf(d)}"><span style="color:${d[2]};display:grid">${ico(d[1],d[3])}</span><span ${d[5]?`id=${d[5]}`:""}>${d[0]}</span></button>`).join("");
-$("xDock").querySelectorAll("button").forEach(b=>b.onclick=()=>{const d=DOCK[+b.dataset.i];macro(d[0],d[4])});
+renderDock();
 $("xSbt").onclick=()=>$("xSide").classList.toggle("off");$("xThemeB").onclick=()=>setTheme(LS("theme",0)+1);$("xCmdBtn").onclick=openCmd;
 $("xFilter").oninput=e=>{Q=e.target.value;$("xFilterX").style.display=Q?"":"none";if(curK!="ov")go("ov");else{renderGrid();renderSide()}};$("xFilterX").onclick=()=>{Q="";catF="all";$("xFilter").value="";$("xFilterX").style.display="none";renderGrid();renderSide()};
 $("xEmptyB").onclick=()=>$("xFilterX").onclick();
@@ -3679,7 +3251,7 @@ const noMotion=matchMedia("(prefers-reduced-motion:reduce)").matches;
 document.addEventListener("mousemove",e=>{const c=e.target.closest&&e.target.closest(".fcard");if(!c)return;const r=c.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;c.style.setProperty("--mx",x+"px");c.style.setProperty("--my",y+"px");if(!noMotion)c.style.transform=`perspective(900px) rotateX(${((y/r.height-.5)*-3.5).toFixed(2)}deg) rotateY(${((x/r.width-.5)*3.5).toFixed(2)}deg) translateY(-2px)`});
 document.addEventListener("mouseout",e=>{const c=e.target.closest&&e.target.closest(".fcard");if(c)c.style.transform=""});
 go("ov");icons();window.addEventListener("load",icons);
-api("settings").then(s=>{OFFM=new Set(s.offeff||[]);window.LITEF=!!s.lite;renderSide();if(curK=="ov")renderGrid()}).catch(()=>0);
+api("settings").then(s=>{OFFM=new Set(s.offeff||[]);window.LITEF=!!s.lite;window.__NATIVE=!!s.nativeNow;wcInit();renderSide();if(curK=="ov")renderGrid()}).catch(()=>0);
 api("native").then(r=>{NAT=r;if(curK!="ov")$("xWbNat").style.display=NAT.includes(curK)?"":"none"}).catch(()=>0);
 api("lockinfo").then(r=>{if(r.locked){const d=document.createElement("div");d.className="pal";d.innerHTML=`<div class=card><b>Toolbox is locked</b><input id=lk type=password placeholder=Password style="width:100%;margin:12px 0"><button class=pri id=lb>Unlock</button></div>`;document.body.appendChild(d);const u=async()=>{await api("unlock",{pw:$("lk").value});d.remove();go(curK);tick().catch(()=>0)};$("lb").onclick=u;$("lk").onkeydown=e=>e.key=="Enter"&&u();$("lk").focus()}}).catch(()=>0);
 tick().catch(()=>0);setInterval(()=>tick().catch(()=>0),2000);planSync();setInterval(planSync,60000);
@@ -3699,6 +3271,10 @@ if __name__ == "__main__":
     try:  # own window if pywebview is installed (pip install pywebview), else the browser
         import webview
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        webview.create_window("Windows 11 Toolbox", f"http://127.0.0.1:{PORT}/", width=1400, height=900, min_size=(1000, 640), background_color="#060911"); webview.start()
+        native = bool(settings().get("native")) or os.environ.get("TOOLBOX_NATIVE") == "1" or os.path.exists(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "native.flag"))
+        _WIN["native"] = native
+        _WIN["w"] = webview.create_window("Windows 11 Toolbox", f"http://127.0.0.1:{PORT}/", width=1400, height=900, min_size=(1000, 640), background_color="#060911", js_api=WinApi(), **({} if native else {"frameless": True, "easy_drag": False}))
+        try: webview.start(private_mode=False, storage_path=os.path.join(os.path.expanduser("~"), ".toolbox_webview"))
+        except TypeError: webview.start()
     except ImportError:
         webbrowser.open(f"http://127.0.0.1:{PORT}/"); srv.serve_forever()
